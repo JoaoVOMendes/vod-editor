@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VOD Editor Studio — Cortes Inteligentes</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app" class="studio-shell">
+    <!-- Top Bar -->
+    <header class="topbar" role="banner">
+      <div class="topbar-left">
+        <div class="brand">
+          <span class="brand-dot" aria-hidden="true"></span>
+          <span class="brand-name">VOD STUDIO</span>
+          <span class="brand-tag">EDITOR IA</span>
+        </div>
+
+        <div class="project-picker">
+          <label for="project-select" class="sr-only">Selecionar Projeto</label>
+          <select id="project-select" class="select-input" title="Projeto ativo">
+            <option value="">Nenhum projeto carregado</option>
+          </select>
+          <button id="btn-delete-project" class="btn btn-icon btn-danger-ghost" type="button" title="Excluir projeto atual" disabled aria-label="Excluir projeto atual">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="3 6 5 6 21 6"></polyline>
+              <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path>
+              <path d="M10 11v6"></path>
+              <path d="M14 11v6"></path>
+              <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path>
+            </svg>
+          </button>
+        </div>
+
+        <button id="btn-new-vod" class="btn btn-primary" type="button">
+          + Novo VOD
+        </button>
+      </div>
+
+      <div class="topbar-right">
+        <div id="capability-badges" class="capability-badges" aria-label="Recursos do sistema">
+          <span class="cap-badge" data-cap="ffmpeg" title="FFmpeg">FFmpeg</span>
+          <span class="cap-badge" data-cap="whisper" title="Faster-Whisper">Whisper</span>
+          <span class="cap-badge" data-cap="ytdlp" title="yt-dlp">yt-dlp</span>
+          <span class="cap-badge" data-cap="ai" title="Provedor de IA">IA</span>
+        </div>
+
+        <div id="ws-indicator" class="ws-indicator" title="Conexão em tempo real (WebSocket)">
+          <span class="ws-dot"></span>
+          <span class="ws-label">WS</span>
+        </div>
+
+        <button id="btn-open-settings" class="btn btn-secondary" type="button">
+          Configurar IA
+        </button>
+      </div>
+    </header>
+
+    <!-- Analysis & User Suggestions Bar -->
+    <section class="analysis-bar" aria-label="Análise de VOD e Sugestões">
+      <div class="analysis-prompt-row">
+        <div class="prompt-field-wrap">
+          <label for="analysis-prompt" class="field-label">Direcionamento para IA</label>
+          <input
+            id="analysis-prompt"
+            type="text"
+            class="text-input"
+            placeholder="Ex: separe mortes engraçadas, kills em sequência e momentos falando de ranked..."
+          />
+        </div>
+
+        <div class="analysis-duration-group">
+          <label class="duration-field">
+            <span>Mín (s)</span>
+            <input id="min-duration-input" type="number" class="number-input" min="10" max="600" step="5" value="60" />
+          </label>
+          <label class="duration-field">
+            <span>Máx (s)</span>
+            <input id="max-duration-input" type="number" class="number-input" min="15" max="900" step="5" value="120" />
+          </label>
+        </div>
+
+        <label class="checkbox-inline" title="Executar transcrição automática com Whisper antes da análise">
+          <input id="run-transcription-check" type="checkbox" checked />
+          <span>Transcrever áudio (Whisper)</span>
+        </label>
+
+        <button id="btn-analyze-vod" class="btn btn-amber" type="button" disabled>
+          Analisar VOD
+        </button>
+      </div>
+
+      <div class="analysis-chips-row">
+        <div class="category-chips" role="group" aria-label="Categorias prioritárias">
+          <span class="chips-label">Categorias:</span>
+          <button type="button" class="chip-btn active" data-category="kill">Kills/Abates</button>
+          <button type="button" class="chip-btn active" data-category="death">Mortes</button>
+          <button type="button" class="chip-btn active" data-category="funny">Falas Engraçadas</button>
+          <button type="button" class="chip-btn active" data-category="clutch">Clutch</button>
+          <button type="button" class="chip-btn active" data-category="hype">Hype</button>
+        </div>
+
+        <div id="analysis-progress-wrap" class="analysis-progress-wrap hidden" aria-live="polite">
+          <div class="progress-track">
+            <div id="analysis-progress-bar" class="progress-fill" style="width: 0%"></div>
+          </div>
+          <span id="analysis-progress-text" class="progress-text">Preparando análise...</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Main Studio Grid -->
+    <main class="studio-main">
+      <!-- Left: Clip List -->
+      <aside class="panel panel-clips" aria-label="Lista de Clipes">
+        <div class="panel-header">
+          <div class="panel-title-group">
+            <h2 class="panel-title">Clipes</h2>
+            <span id="clips-count-badge" class="count-pill">0</span>
+          </div>
+          <div class="clips-controls">
+            <label for="clips-sort-select" class="sr-only">Ordenar clipes</label>
+            <select id="clips-sort-select" class="select-input select-compact">
+              <option value="score">Score</option>
+              <option value="time">Tempo</option>
+            </select>
+            <button id="btn-toggle-all-clips" class="btn btn-ghost btn-xs" type="button" title="Selecionar ou desmarcar todos">
+              Todos
+            </button>
+          </div>
+        </div>
+
+        <div id="clip-list" class="clip-list" role="list">
+          <div class="empty-state">
+            <p class="empty-title">Nenhum clipe detectado</p>
+            <p class="empty-desc">Carregue um VOD ou clique em <strong>Analisar VOD</strong> para gerar cortes automáticos.</p>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Center: Video Player + Interactive Timeline -->
+      <section class="center-stage" aria-label="Reprodutor e Linha do Tempo">
+        <div class="player-panel">
+          <div class="player-toolbar">
+            <div class="player-toolbar-left">
+              <span id="project-meta-badge" class="meta-badge">Sem vídeo</span>
+              <span id="player-timecode" class="timecode-display">00:00:00 / 00:00:00</span>
+            </div>
+            <div class="player-toolbar-right">
+              <button id="btn-toggle-preview-916" class="btn btn-secondary btn-sm" type="button" aria-pressed="false">
+                Preview 9:16
+              </button>
+              <button id="btn-toggle-loop" class="btn btn-secondary btn-sm" type="button" aria-pressed="false">
+                Loop Clipe
+              </button>
+              <button id="btn-mark-in" class="btn btn-secondary btn-sm" type="button" title="Atalho: tecla I" disabled>
+                Definir Início [I]
+              </button>
+              <button id="btn-mark-out" class="btn btn-secondary btn-sm" type="button" title="Atalho: tecla O" disabled>
+                Definir Fim [O]
+              </button>
+              <button id="btn-new-manual-clip" class="btn btn-cyan btn-sm" type="button" disabled>
+                + Novo Clipe Manual
+              </button>
+            </div>
+          </div>
+
+          <div class="video-viewport" id="video-viewport">
+            <div id="video-placeholder" class="video-placeholder">
+              <p class="placeholder-title">Estúdio pronto para edição</p>
+              <p class="placeholder-sub">Abra um arquivo local, cole um link da Twitch/YouTube ou gere o VOD Demo.</p>
+              <button id="btn-placeholder-new-vod" class="btn btn-primary" type="button">+ Carregar VOD</button>
+            </div>
+
+            <div class="video-stage-inner hidden" id="video-stage-inner">
+              <video id="vod-video" controls preload="metadata" playsinline></video>
+
+              <!-- 9:16 Framing Overlay -->
+              <div id="framing-overlay" class="framing-overlay hidden" aria-hidden="true">
+                <div id="overlay-gameplay-frame" class="overlay-box overlay-gameplay">
+                  <span class="overlay-tag">Gameplay 9:16</span>
+                </div>
+                <div id="overlay-cam-box" class="overlay-box overlay-cam">
+                  <span class="overlay-tag">Webcam</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="timeline-panel">
+          <div class="timeline-header">
+            <div class="timeline-legend">
+              <span class="legend-item"><i class="swatch swatch-audio"></i>Áudio RMS</span>
+              <span class="legend-item"><i class="swatch swatch-scene"></i>Ação / Cena</span>
+              <span class="legend-item"><i class="swatch swatch-clip"></i>Clipe Ativo</span>
+            </div>
+            <div class="timeline-zoom">
+              <label for="timeline-zoom-slider">Zoom</label>
+              <input id="timeline-zoom-slider" type="range" min="1" max="12" step="0.5" value="1" />
+              <span id="timeline-zoom-value" class="mono-text">1.0x</span>
+            </div>
+          </div>
+          <div id="timeline-container" class="timeline-canvas-wrap">
+            <canvas id="timeline-canvas"></canvas>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right: Clip Inspector -->
+      <aside id="clip-inspector-panel" class="panel panel-inspector" aria-label="Inspetor de Clipe">
+        <div class="panel-header">
+          <h2 class="panel-title">Inspetor do Clipe</h2>
+          <span id="inspector-clip-id" class="mono-muted"></span>
+        </div>
+        <div id="clip-inspector-body" class="inspector-body">
+          <div class="empty-state">
+            <p class="empty-title">Nenhum clipe selecionado</p>
+            <p class="empty-desc">Selecione um clipe à esquerda ou crie um corte manual no reprodutor.</p>
+          </div>
+        </div>
+      </aside>
+    </main>
+
+    <!-- Footer Batch Bar -->
+    <footer class="batch-bar" role="contentinfo">
+      <div class="batch-left">
+        <span id="batch-selected-count" class="batch-count">0 clipes selecionados</span>
+        <span id="batch-status-text" class="batch-status"></span>
+      </div>
+      <div class="batch-center">
+        <div id="batch-progress-wrap" class="batch-progress-wrap hidden">
+          <div class="progress-track">
+            <div id="batch-progress-bar" class="progress-fill progress-emerald" style="width: 0%"></div>
+          </div>
+          <span id="batch-progress-pct" class="mono-text">0%</span>
+        </div>
+      </div>
+      <div class="batch-right">
+        <button id="btn-export-batch" class="btn btn-emerald" type="button" disabled>
+          Exportar Selecionados em Lote
+        </button>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <!-- Modal Mounts -->
+  <div id="vod-loader-modal-root"></div>
+  <div id="settings-modal-root"></div>
+  <div id="export-preview-modal-root"></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

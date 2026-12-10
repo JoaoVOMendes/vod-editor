@@ -1,0 +1,296 @@
+const TRANSCRIPT_INTEREST_TERMS = [
+  'matei', 'abate', 'kill', 'triple', 'quadra', 'penta', 'ace', 'headshot', 'hs', 'capa',
+  'deitei', 'levei', 'eliminei', 'morri', 'matou', 'tomei', 'fui de base', 'rip', 'roubado',
+  'kkkk', 'haha', 'rsrs', 'engracado', 'rindo', 'socorro', 'bugou', 'trollei', 'absurdo',
+  'clutch', '1v', 'ultimo', 'ganhei', 'vencemos', 'virada', 'defuse', 'plant', 'ranked',
+  'caralho', 'nossa', 'mds', 'wtf', 'omg', 'insano', 'clipa', 'clip'
+];
+
+function stripAccents(str) {
+  return String(str || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+}
+
+function clamp(val, min, max) {
+  return Math.max(min, Math.min(max, val));
+}
+
+function round2(val) {
+  return Math.round(val * 100) / 100;
+}
+
+/**
+ * Computes Intersection-over-Union (IoU) between two [start, end] intervals.
+ */
+function computeIoU(a, b) {
+  const interStart = Math.max(a.start, b.start);
+  const interEnd = Math.min(a.end, b.end);
+  const intersection = Math.max(0, interEnd - interStart);
+  if (intersection <= 0) return 0;
+  const union = (a.end - a.start) + (b.end - b.start) - intersection;
+  return union > 0 ? intersection / union : 0;
+}
+
+/**
+ * Scores a transcript segment for conversational excitement or gaming action cues.
+ */
+function scoreTranscriptSegment(seg) {
+  const raw = String(seg?.text || '');
+  if (!raw.trim()) return 0;
+  const norm = stripAccents(raw);
+
+  let hits = 0;
+  for (const term of TRANSCRIPT_INTEREST_TERMS) {
+    if (norm.includes(term)) hits += 1;
+  }
+
+  const exclamations = (raw.match(/!/g) || []).length;
+  const laughs = (norm.match(/(k{3,}|ha{2,}|rs{2,})/g) || []).length;
+  const capsWords = (raw.match(/\b[A-ZÁÉÍÓÚÃÕÇ]{3,}\b/g) || []).length;
+
+  return hits * 0.35 + Math.min(3, exclamations) * 0.12 + laughs * 0.3 + Math.min(2, capsWords) * 0.1;
+}
+
+/**
+ * Collects combined peak anchors from audio/scene signals and interesting transcript segments.
+ */
+function collectAnchors(duration, signals, transcript, maxClips) {
+  const anchors = [];
+  const audioRms = Array.isArray(signals?.audioRms) ? signals.audioRms : [];
+  const sceneScore = Array.isArray(signals?.sceneScore) ? signals.sceneScore : [];
+  const combined = Array.isArray(signals?.combinedEnergy) ? signals.combinedEnergy : [];
+
+  const getSignalAt = (t) => {
+    const idx = clamp(Math.floor(t), 0, Math.max(0, combined.length - 1));
+    return {
+      audio: audioRms[idx] ?? 0,
+      scene: sceneScore[idx] ?? 0,
+      score: combined[idx] ?? 0,
+    };
+  };
+
+  if (Array.isArray(signals?.peaks) && signals.peaks.length > 0) {
+    for (const peak of signals.peaks.slice(0, maxClips * 2)) {
+      const t = clamp(Number(peak.time) || 0, 0, duration);
+      anchors.push({
+        time: t,
+        priority: Number(peak.score) || getSignalAt(t).score || 0.5,
+        source: 'signal',
+      });
+    }
+  } else if (combined.length > 0) {
+    for (let i = 0; i < combined.length; i += 1) {
+      const val = combined[i];
+      const left = i > 0 ? combined[i - 1] : -1;
+      const right = i + 1 < combined.length ? combined[i + 1] : -1;
+      if (val >= 0.25 && val >= left && val >= right) {
+        anchors.push({ time: i, priority: val, source: 'signal' });
+      }
+    }
+  }
+
+  if (Array.isArray(transcript) && transcript.length > 0) {
+    for (const seg of transcript) {
+      const textScore = scoreTranscriptSegment(seg);
+      if (textScore >= 0.24) {
+        const mid = clamp(((Number(seg.start) || 0) + (Number(seg.end) || 0)) / 2, 0, duration);
+        const sig = getSignalAt(mid);
+        anchors.push({
+          time: mid,
+          priority: Math.min(1.5, sig.score * 0.6 + textScore),
+          source: 'transcript',
+        });
+      }
+    }
+  }
+
+  // Fallback coverage anchors when signals and transcript produce too few candidates.
+  if (anchors.length === 0 && duration > 0) {
+    const step = Math.max(30, duration / Math.min(maxClips, 4));
+    for (let t = step / 2; t < duration; t += step) {
+      anchors.push({ time: t, priority: 0.1, source: 'fallback' });
+    }
+  }
+
+  anchors.sort((a, b) => b.priority - a.priority);
+  return anchors;
+}
+
+/**
+ * Snaps a boundary timestamp to the nearest natural speech segment edge within `toleranceSec`.
+ */
+function snapToSpeechBoundary(targetTime, transcript, edge, minBound, maxBound, toleranceSec = 8) {
+  if (!Array.isArray(transcript) || transcript.length === 0) {
+    return clamp(targetTime, minBound, maxBound);
+  }
+
+  let bestTime = targetTime;
+  let bestDist = toleranceSec + 0.001;
+
+  for (const seg of transcript) {
+    const candidate = edge === 'start' ? Number(seg.start) : Number(seg.end);
+    if (!Number.isFinite(candidate)) continue;
+    if (candidate < minBound || candidate > maxBound) continue;
+    const dist = Math.abs(candidate - targetTime);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestTime = candidate;
+    }
+  }
+
+  return clamp(bestTime, minBound, maxBound);
+}
+
+/**
+ * Builds a single bounded [start, end] window around `peakTime` with pre/post-roll and speech snapping.
+ */
+function buildWindowAroundPeak(peakTime, duration, transcript, minDuration, maxDuration) {
+  const effectiveMin = Math.min(minDuration, duration);
+  const effectiveMax = Math.min(maxDuration, duration);
+
+  if (duration <= effectiveMin) {
+    return { start: 0, end: round2(duration) };
+  }
+
+  const targetLen = clamp(
+    effectiveMin + Math.min(15, (effectiveMax - effectiveMin) * 0.25),
+    effectiveMin,
+    effectiveMax
+  );
+
+  // Preserve 12-20s pre-roll and 10-15s post-roll around the main peak, then fill targetLen.
+  const preRoll = clamp(targetLen * 0.56, 16, Math.max(16, targetLen - 13));
+  const postRoll = Math.max(13, targetLen - preRoll);
+
+  let start = peakTime - preRoll;
+  let end = peakTime + postRoll;
+
+  if (start < 0) {
+    end = Math.min(duration, end + Math.abs(start));
+    start = 0;
+  }
+  if (end > duration) {
+    start = Math.max(0, start - (end - duration));
+    end = duration;
+  }
+
+  // Snap start/end to nearby speech boundaries without violating [effectiveMin, effectiveMax] or pre/post-roll.
+  const maxStart = Math.max(0, Math.min(peakTime - Math.min(12, peakTime), end - effectiveMin));
+  const minStart = Math.max(0, end - effectiveMax);
+  start = snapToSpeechBoundary(start, transcript, 'start', minStart, maxStart, 8);
+
+  const minEnd = Math.min(duration, Math.max(peakTime + Math.min(10, duration - peakTime), start + effectiveMin));
+  const maxEnd = Math.min(duration, start + effectiveMax);
+  end = snapToSpeechBoundary(end, transcript, 'end', minEnd, maxEnd, 8);
+
+  // Final strict bounds clamp.
+  start = clamp(start, 0, Math.max(0, duration - effectiveMin));
+  end = clamp(end, Math.min(duration, start + effectiveMin), Math.min(duration, start + effectiveMax));
+
+  return {
+    start: round2(start),
+    end: round2(end),
+  };
+}
+
+/**
+ * Computes window signal summary and extracts overlapping transcript segments.
+ */
+function enrichWindow(bounds, anchor, signals, transcript) {
+  const { start, end } = bounds;
+  const audioRms = Array.isArray(signals?.audioRms) ? signals.audioRms : [];
+  const sceneScore = Array.isArray(signals?.sceneScore) ? signals.sceneScore : [];
+  const combined = Array.isArray(signals?.combinedEnergy) ? signals.combinedEnergy : [];
+
+  const sIdx = Math.max(0, Math.floor(start));
+  const eIdx = Math.max(sIdx + 1, Math.ceil(end));
+
+  let audioPeak = 0;
+  let scenePeak = 0;
+  let energySum = 0;
+  let energyMax = 0;
+  let count = 0;
+
+  for (let i = sIdx; i < eIdx && i < combined.length; i += 1) {
+    const a = audioRms[i] ?? 0;
+    const sc = sceneScore[i] ?? 0;
+    const c = combined[i] ?? 0;
+    if (a > audioPeak) audioPeak = a;
+    if (sc > scenePeak) scenePeak = sc;
+    if (c > energyMax) energyMax = c;
+    energySum += c;
+    count += 1;
+  }
+
+  const meanEnergy = count > 0 ? energySum / count : 0;
+  const signalScore = round2(Math.min(1, 0.65 * energyMax + 0.35 * meanEnergy));
+
+  const segments = Array.isArray(transcript)
+    ? transcript.filter((seg) => Number(seg.end) > start && Number(seg.start) < end)
+    : [];
+
+  const transcriptText = segments.map((s) => String(s.text || '').trim()).filter(Boolean).join(' ');
+
+  return {
+    start,
+    end,
+    duration: round2(end - start),
+    peakTime: round2(anchor.time),
+    signalScore,
+    audioPeak: round2(audioPeak),
+    scenePeak: round2(scenePeak),
+    priority: anchor.priority,
+    source: anchor.source,
+    segments,
+    transcriptText,
+  };
+}
+
+/**
+ * Builds deduplicated candidate clip windows around signal peaks and transcript highlights.
+ */
+export function buildCandidateWindows({
+  duration,
+  signals,
+  transcript = [],
+  minDuration = 60,
+  maxDuration = 120,
+  maxClips = 12,
+}) {
+  const totalDuration = Number(duration);
+  if (!Number.isFinite(totalDuration) || totalDuration <= 0) {
+    return [];
+  }
+
+  const safeMin = Math.max(5, Number(minDuration) || 60);
+  const safeMax = Math.max(safeMin, Number(maxDuration) || 120);
+  const limit = Math.max(1, Number(maxClips) || 12);
+
+  const anchors = collectAnchors(totalDuration, signals, transcript, limit);
+  const rawWindows = [];
+
+  for (const anchor of anchors) {
+    const bounds = buildWindowAroundPeak(anchor.time, totalDuration, transcript, safeMin, safeMax);
+    if (bounds.end - bounds.start <= 0) continue;
+    rawWindows.push(enrichWindow(bounds, anchor, signals, transcript));
+  }
+
+  // Greedy NMS deduplication by priority descending, rejecting > 40% IoU overlaps.
+  rawWindows.sort((a, b) => b.priority - a.priority);
+  const kept = [];
+  for (const win of rawWindows) {
+    const overlaps = kept.some((existing) => computeIoU(existing, win) > 0.4);
+    if (!overlaps) {
+      kept.push(win);
+      if (kept.length >= limit) break;
+    }
+  }
+
+  kept.sort((a, b) => a.start - b.start);
+  return kept.map((win, idx) => ({
+    windowIndex: idx,
+    ...win,
+  }));
+}

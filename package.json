@@ -1,0 +1,15 @@
+{
+  "name": "vod-editor",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Editor inteligente de VODs para geração de clipes verticais com IA, transcrição local e legendas dinâmicas.",
+  "type": "module",
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test tests/*.test.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "ws": "^8.18.0"
+  }
+}
