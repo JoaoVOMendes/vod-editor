@@ -1,8 +1,22 @@
 {
   "name": "vod-editor",
   "version": "1.0.0",
-  "private": true,
-  "description": "Editor inteligente de VODs para geração de clipes verticais com IA, transcrição local e legendas dinâmicas.",
+  "license": "MIT",
+  "description": "Local-first AI VOD clipping studio for turning long streams and recordings into 9:16 vertical shorts with word-level Whisper captions.",
+  "keywords": [
+    "vod-editor",
+    "ai-video-clipper",
+    "shorts-generator",
+    "twitch",
+    "youtube-shorts",
+    "ffmpeg",
+    "faster-whisper",
+    "self-hosted",
+    "open-source"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "type": "module",
   "scripts": {
     "start": "node src/server.js",

@@ -175,7 +175,7 @@ export async function detectPythonWithWhisper() {
       candidates.push(venvPath);
     }
   }
-  candidates.push('python');
+  candidates.push('python', 'python3');
 
   for (const candidate of candidates) {
     const looksLikePath = candidate.includes('\\') || candidate.includes('/') || candidate.endsWith('.exe');

@@ -221,14 +221,18 @@ describe('generateDemoVod + probeVideo + generateThumbnail', () => {
   });
 });
 
-describe('Default VODS storage config (D:\\VODS)', () => {
-  it('configures VODS_DIR to D:\\VODS and ensures baixados/clipes directories exist on disk', () => {
-    assert.equal(config.VODS_DIR, 'D:\\VODS');
-    assert.equal(config.VODS_DOWNLOADS_DIR, 'D:\\VODS\\baixados');
-    assert.equal(config.VODS_CLIPS_DIR, 'D:\\VODS\\clipes');
+describe('Default VODS storage config', () => {
+  it('configures VODS_DIR based on environment/drive and ensures baixados/clipes directories exist on disk', () => {
+    const expectedVodsDir = process.env.VOD_DIR
+      ? path.resolve(process.env.VOD_DIR)
+      : (fs.existsSync('D:\\') ? 'D:\\VODS' : path.join(config.DATA_DIR, 'vods'));
 
-    assert.equal(fs.statSync('D:\\VODS').isDirectory(), true);
-    assert.equal(fs.statSync('D:\\VODS\\baixados').isDirectory(), true);
-    assert.equal(fs.statSync('D:\\VODS\\clipes').isDirectory(), true);
+    assert.equal(config.VODS_DIR, expectedVodsDir);
+    assert.equal(config.VODS_DOWNLOADS_DIR, path.join(expectedVodsDir, 'baixados'));
+    assert.equal(config.VODS_CLIPS_DIR, path.join(expectedVodsDir, 'clipes'));
+
+    assert.equal(fs.statSync(config.VODS_DIR).isDirectory(), true);
+    assert.equal(fs.statSync(config.VODS_DOWNLOADS_DIR).isDirectory(), true);
+    assert.equal(fs.statSync(config.VODS_CLIPS_DIR).isDirectory(), true);
   });
 });
