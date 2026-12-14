@@ -14,6 +14,13 @@ const VODS_DIR = process.env.VOD_DIR
   ? path.resolve(process.env.VOD_DIR)
   : (fs.existsSync('D:\\') ? 'D:\\VODS' : path.join(DATA_DIR, 'vods'));
 
+export const SUPPORTED_VIDEO_ENCODERS = ['libx264', 'h264_nvenc', 'h264_amf'];
+
+export function resolveVideoEncoder(value = process.env.VOD_VIDEO_ENCODER) {
+  const normalized = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  return SUPPORTED_VIDEO_ENCODERS.includes(normalized) ? normalized : 'libx264';
+}
+
 export const config = {
   PORT: Number(process.env.PORT) || 3470,
   ROOT_DIR,
@@ -24,6 +31,7 @@ export const config = {
   VODS_DIR,
   VODS_DOWNLOADS_DIR: path.join(VODS_DIR, 'baixados'),
   VODS_CLIPS_DIR: path.join(VODS_DIR, 'clipes'),
+  VIDEO_ENCODER: resolveVideoEncoder(process.env.VOD_VIDEO_ENCODER),
   DEFAULT_MIN_CLIP_SEC: 60,
   DEFAULT_MAX_CLIP_SEC: 120,
   ALLOWED_VIDEO_EXTS: ['.mp4', '.mkv', '.mov', '.webm', '.avi', '.flv', '.ts', '.m4v'],

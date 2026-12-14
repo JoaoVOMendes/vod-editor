@@ -5,12 +5,17 @@ import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
+import { config, resolveVideoEncoder, SUPPORTED_VIDEO_ENCODERS } from '../src/config.js';
 import { generateDemoVod, probeVideo } from '../src/engines/vod-ingestor.js';
 import {
   sliceCaptionsForClip,
   buildAssSubtitles,
 } from '../src/engines/subtitle-builder.js';
-import { exportClip } from '../src/engines/clip-exporter.js';
+import {
+  buildFfmpegExportArgs,
+  buildVideoEncoderArgs,
+  exportClip,
+} from '../src/engines/clip-exporter.js';
 
 describe('Subtitle slicing & ASS generation', () => {
   const sampleTranscript = [
@@ -156,5 +161,75 @@ describe('FFmpeg clip-exporter (split-cam + ASS burn-in & blur-bg)', () => {
     assert.equal(probed.videoCodec, 'h264');
     assert.ok(probed.duration > 0);
     assert.ok(probed.fileSize > 10240);
+  });
+});
+
+describe('Video encoder selection & FFmpeg args generation', () => {
+  it('resolves supported encoders and safely falls back to libx264 on invalid values', () => {
+    assert.deepEqual(SUPPORTED_VIDEO_ENCODERS, ['libx264', 'h264_nvenc', 'h264_amf']);
+    assert.equal(config.VIDEO_ENCODER, resolveVideoEncoder(process.env.VOD_VIDEO_ENCODER));
+
+    assert.equal(resolveVideoEncoder('libx264'), 'libx264');
+    assert.equal(resolveVideoEncoder(' h264_nvenc '), 'h264_nvenc');
+    assert.equal(resolveVideoEncoder('H264_AMF'), 'h264_amf');
+
+    assert.equal(resolveVideoEncoder(undefined), 'libx264');
+    assert.equal(resolveVideoEncoder(''), 'libx264');
+    assert.equal(resolveVideoEncoder('h264_qsv'), 'libx264');
+    assert.equal(resolveVideoEncoder('libx265; rm -rf /'), 'libx264');
+  });
+
+  it('generates encoder-specific FFmpeg video args for libx264, h264_nvenc, and h264_amf', () => {
+    assert.deepEqual(buildVideoEncoderArgs('libx264'), [
+      '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '21', '-pix_fmt', 'yuv420p',
+    ]);
+    assert.deepEqual(buildVideoEncoderArgs('h264_nvenc'), [
+      '-c:v', 'h264_nvenc', '-preset', 'p4', '-rc', 'vbr', '-cq', '21', '-pix_fmt', 'yuv420p',
+    ]);
+    assert.deepEqual(buildVideoEncoderArgs('h264_amf'), [
+      '-c:v', 'h264_amf', '-quality', 'balanced', '-rc', 'cqp', '-qp_i', '21', '-qp_p', '21', '-pix_fmt', 'yuv420p',
+    ]);
+    assert.deepEqual(buildVideoEncoderArgs('invalid_codec'), buildVideoEncoderArgs('libx264'));
+  });
+
+  it('builds deterministic FFmpeg export args from VOD_VIDEO_ENCODER with safe fallback', () => {
+    const prevEncoder = process.env.VOD_VIDEO_ENCODER;
+    try {
+      process.env.VOD_VIDEO_ENCODER = 'h264_nvenc';
+      const nvencResult = buildFfmpegExportArgs({
+        videoPath: 'demo.mp4',
+        start: 5,
+        clipDuration: 12,
+        filterConfig: { isComplex: true, filter: '[0:v]null[vout]' },
+        hasAudio: true,
+        fileName: 'out.mp4',
+      });
+      assert.equal(nvencResult.videoEncoder, 'h264_nvenc');
+      assert.ok(nvencResult.args.includes('-filter_complex'));
+      assert.ok(nvencResult.args.includes('h264_nvenc'));
+      assert.ok(!nvencResult.args.includes('-crf'));
+      assert.ok(nvencResult.args.includes('-c:a'));
+
+      process.env.VOD_VIDEO_ENCODER = 'bogus_encoder';
+      const fallbackResult = buildFfmpegExportArgs({
+        videoPath: 'demo.mp4',
+        start: 0,
+        clipDuration: 8,
+        filterConfig: { isComplex: false, filter: 'scale=1280:720' },
+        hasAudio: false,
+        fileName: 'out_fallback.mp4',
+      });
+      assert.equal(fallbackResult.videoEncoder, 'libx264');
+      assert.ok(fallbackResult.args.includes('-vf'));
+      assert.ok(fallbackResult.args.includes('libx264'));
+      assert.ok(fallbackResult.args.includes('-crf'));
+      assert.ok(fallbackResult.args.includes('-an'));
+    } finally {
+      if (prevEncoder === undefined) {
+        delete process.env.VOD_VIDEO_ENCODER;
+      } else {
+        process.env.VOD_VIDEO_ENCODER = prevEncoder;
+      }
+    }
   });
 });
