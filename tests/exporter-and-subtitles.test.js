@@ -13,8 +13,11 @@ import {
 } from '../src/engines/subtitle-builder.js';
 import {
   buildFfmpegExportArgs,
+  buildTwitchClipperManifest,
   buildVideoEncoderArgs,
   exportClip,
+  exportTwitchClipperManifest,
+  getEncoderCapabilities,
 } from '../src/engines/clip-exporter.js';
 
 describe('Subtitle slicing & ASS generation', () => {
@@ -230,6 +233,63 @@ describe('Video encoder selection & FFmpeg args generation', () => {
       } else {
         process.env.VOD_VIDEO_ENCODER = prevEncoder;
       }
+    }
+  });
+
+  it('summarizes GPU/CPU encoder capabilities deterministically', () => {
+    const cpuOnly = getEncoderCapabilities({ availableEncoders: ['libx264'], configuredEncoder: 'h264_nvenc' });
+    assert.equal(cpuOnly.configuredEncoder, 'h264_nvenc');
+    assert.equal(cpuOnly.configuredAvailable, false);
+    assert.equal(cpuOnly.gpuAvailable, false);
+    assert.equal(cpuOnly.recommendedEncoder, 'libx264');
+
+    const withNvenc = getEncoderCapabilities({
+      availableEncoders: ' V..... libx264 \n V....D h264_nvenc \n',
+      configuredEncoder: 'libx264',
+    });
+    assert.equal(withNvenc.gpuAvailable, true);
+    assert.deepEqual(withNvenc.gpuEncoders, ['h264_nvenc']);
+    assert.equal(withNvenc.recommendedEncoder, 'h264_nvenc');
+
+    const withAmf = getEncoderCapabilities({
+      availableEncoders: ['libx264', 'h264_nvenc', 'h264_amf'],
+      configuredEncoder: 'h264_amf',
+    });
+    assert.equal(withAmf.configuredAvailable, true);
+    assert.equal(withAmf.recommendedEncoder, 'h264_amf');
+    assert.equal(withAmf.encoders.find((e) => e.name === 'h264_amf')?.vendor, 'amd');
+  });
+
+  it('builds and exports deterministic twitch-clipper compatible manifests', async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'vod-manifest-test-'));
+    try {
+      const project = {
+        id: 'proj_1',
+        title: 'Ranked Stream',
+        source: { filePath: 'vod.mp4' },
+        clips: [
+          { id: 'c1', title: 'Ace Clutch!', start: 10, end: 32.5, score: 91.6, category: 'clutch', exportPreset: 'split-cam' },
+          { id: 'c2', title: 'Skipped', start: 40, end: 50, selected: false },
+        ],
+        exports: [
+          { id: 'exp_1', clipId: 'c1', fileName: 'ace_clutch.mp4', preset: 'split-cam', videoEncoder: 'h264_nvenc', duration: 22.5, width: 1080, height: 1920, fileSize: 4096 },
+        ],
+      };
+      const { filePath, manifest } = await exportTwitchClipperManifest({
+        outDir: tmpDir,
+        project,
+        generatedAt: '2026-12-15T00:00:00.000Z',
+      });
+      assert.equal(manifest.schema, 'twitch-clipper.manifest.v1');
+      assert.equal(manifest.clipCount, 1);
+      assert.equal(manifest.clips[0].filename, 'ace_clutch.mp4');
+      assert.equal(manifest.clips[0].score, 92);
+      assert.equal(manifest.clips[0].triggerType, 'clutch');
+      assert.equal(manifest.clips[0].verticalExports[0].videoEncoder, 'h264_nvenc');
+      const disk = JSON.parse(await fsp.readFile(filePath, 'utf8'));
+      assert.deepEqual(disk, buildTwitchClipperManifest({ project, generatedAt: '2026-12-15T00:00:00.000Z' }));
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
     }
   });
 });

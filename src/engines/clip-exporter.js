@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { config, resolveVideoEncoder } from '../config.js';
+import { config, resolveVideoEncoder, SUPPORTED_VIDEO_ENCODERS } from '../config.js';
 import { writeAssFile } from './subtitle-builder.js';
 import { probeVideo } from './vod-ingestor.js';
 
@@ -62,6 +62,70 @@ export function buildFfmpegExportArgs({
   );
 
   return { args, videoEncoder: resolvedEncoder };
+}
+
+const ENCODER_METADATA = {
+  libx264: { kind: 'cpu', vendor: 'cpu', label: 'x264 (CPU)' },
+  h264_nvenc: { kind: 'gpu', vendor: 'nvidia', label: 'NVIDIA NVENC' },
+  h264_amf: { kind: 'gpu', vendor: 'amd', label: 'AMD AMF' },
+};
+
+function parseAvailableEncoders(availableEncoders) {
+  if (availableEncoders === undefined || availableEncoders === null) {
+    return null;
+  }
+  if (typeof availableEncoders === 'string') {
+    const lower = availableEncoders.toLowerCase();
+    return SUPPORTED_VIDEO_ENCODERS.filter((enc) => new RegExp(`\\b${enc}\\b`).test(lower));
+  }
+  const items = availableEncoders instanceof Set
+    ? Array.from(availableEncoders)
+    : Array.isArray(availableEncoders)
+      ? availableEncoders
+      : [];
+  const normalized = new Set(
+    items.map((item) => String(item ?? '').trim().toLowerCase()).filter(Boolean)
+  );
+  return SUPPORTED_VIDEO_ENCODERS.filter((enc) => normalized.has(enc));
+}
+
+/**
+ * Summarizes configured, available, and recommended CPU/GPU video encoders.
+ */
+export function getEncoderCapabilities({
+  availableEncoders,
+  configuredEncoder,
+  env = process.env,
+} = {}) {
+  const resolvedConfigured = resolveVideoEncoder(
+    configuredEncoder ?? env?.VOD_VIDEO_ENCODER ?? config.VIDEO_ENCODER
+  );
+  const parsed = parseAvailableEncoders(availableEncoders);
+  const available = parsed === null ? ['libx264'] : parsed;
+  const gpuEncoders = available.filter((enc) => enc !== 'libx264');
+
+  const recommendedEncoder =
+    resolvedConfigured !== 'libx264' && available.includes(resolvedConfigured)
+      ? resolvedConfigured
+      : gpuEncoders[0]
+        || (available.includes(resolvedConfigured) ? resolvedConfigured : null)
+        || (available.includes('libx264') ? 'libx264' : available[0] || 'libx264');
+
+  return {
+    configuredEncoder: resolvedConfigured,
+    configuredAvailable: available.includes(resolvedConfigured),
+    recommendedEncoder,
+    gpuAvailable: gpuEncoders.length > 0,
+    gpuEncoders,
+    availableEncoders: available,
+    supportedEncoders: [...SUPPORTED_VIDEO_ENCODERS],
+    encoders: SUPPORTED_VIDEO_ENCODERS.map((name) => ({
+      name,
+      ...ENCODER_METADATA[name],
+      available: available.includes(name),
+      ffmpegArgs: buildVideoEncoderArgs(name),
+    })),
+  };
 }
 
 const CAM_REGION_BOXES = {
@@ -386,4 +450,129 @@ export async function exportBatch({ videoPath, clips, outDir, onProgress }) {
   }
 
   return results;
+}
+
+/**
+ * Builds a twitch-clipper compatible JSON manifest from project clips and export records.
+ */
+export function buildTwitchClipperManifest({
+  project = null,
+  clips,
+  exports: exportRecords,
+  includeUnselected = false,
+  generatedAt = new Date().toISOString(),
+} = {}) {
+  const sourceClips = Array.isArray(clips)
+    ? clips
+    : Array.isArray(project?.clips)
+      ? project.clips
+      : [];
+  const selectedClips = sourceClips.filter(
+    (clip) => clip && typeof clip === 'object' && (includeUnselected || clip.selected !== false)
+  );
+
+  const exportsList = Array.isArray(exportRecords)
+    ? exportRecords
+    : Array.isArray(project?.exports)
+      ? project.exports
+      : [];
+  const exportsByClipId = new Map();
+  for (const exp of exportsList) {
+    if (!exp || typeof exp !== 'object') continue;
+    const key = exp.clipId || exp.id;
+    if (!key) continue;
+    const list = exportsByClipId.get(key) || [];
+    list.push(exp);
+    exportsByClipId.set(key, list);
+  }
+
+  const mappedClips = selectedClips.map((clip, index) => {
+    const id = String(clip.id || `clip_${index + 1}`);
+    const matchedExports = exportsByClipId.get(id) || [];
+    const primaryExport = matchedExports[0] || null;
+    const preset = primaryExport?.preset || clip.exportPreset || 'split-cam';
+    const start = Math.max(0, Number(clip.start) || 0);
+    const end = Math.max(start, Number(clip.end) || start);
+    const parsedDuration = Number(clip.duration);
+    const duration = primaryExport?.duration
+      ?? (Number.isFinite(parsedDuration) && parsedDuration > 0
+        ? Number(parsedDuration.toFixed(3))
+        : Number((end - start).toFixed(3)));
+    const dims = computeTargetDimensions(preset, 0, 0);
+    const width = primaryExport?.width || Number(clip.width) || dims.width;
+    const height = primaryExport?.height || Number(clip.height) || dims.height;
+    const fallbackName = `${sanitizeSlug(clip.title || id, id)}_${preset}.mp4`;
+    const filename = primaryExport?.fileName
+      || (primaryExport?.filePath ? path.basename(primaryExport.filePath) : null)
+      || clip.fileName
+      || fallbackName;
+
+    const verticalExports = matchedExports.map((exp) => {
+      const expFilename = exp.fileName
+        || (exp.filePath ? path.basename(exp.filePath) : filename);
+      return {
+        id: exp.id || id,
+        preset: exp.preset || preset,
+        filename: expFilename,
+        url: `/api/media/${expFilename}`,
+        videoEncoder: exp.videoEncoder || 'libx264',
+        captionStyle: exp.captionStyle || clip.captionStyle || 'reels-pop',
+        burnCaptions: Boolean(exp.burnCaptions ?? clip.burnCaptions),
+      };
+    });
+
+    return {
+      id,
+      title: String(clip.title || id),
+      filename,
+      url: `/api/media/${filename}`,
+      createdAt: primaryExport?.createdAt || clip.createdAt || generatedAt,
+      source: 'vod-editor',
+      triggerType: String(clip.category || clip.triggerType || 'vod-highlight'),
+      score: Math.round(Number(clip.score) || 0),
+      start,
+      end,
+      duration,
+      width,
+      height,
+      sizeBytes: Number(primaryExport?.fileSize ?? clip.sizeBytes ?? 0) || 0,
+      verticalExports,
+    };
+  });
+
+  return {
+    schema: 'twitch-clipper.manifest.v1',
+    schemaVersion: 1,
+    sourceApp: 'vod-editor',
+    generatedAt,
+    projectId: project?.id ?? null,
+    projectTitle: project?.title ?? project?.source?.title ?? null,
+    sourceVideo: project?.source?.filePath ?? null,
+    clipCount: mappedClips.length,
+    clips: mappedClips,
+  };
+}
+
+/**
+ * Writes a twitch-clipper compatible JSON manifest file to disk.
+ */
+export async function exportTwitchClipperManifest({
+  outPath,
+  outDir,
+  fileName = 'twitch-clipper-manifest.json',
+  ...manifestOptions
+} = {}) {
+  const resolvedPath = outPath
+    ? path.resolve(outPath)
+    : outDir
+      ? path.resolve(outDir, fileName)
+      : null;
+  if (!resolvedPath) {
+    throw new Error('outPath ou outDir é obrigatório para exportTwitchClipperManifest.');
+  }
+
+  const manifest = buildTwitchClipperManifest(manifestOptions);
+  await fs.mkdir(path.dirname(resolvedPath), { recursive: true });
+  await fs.writeFile(resolvedPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+  return { filePath: resolvedPath, manifest };
 }
