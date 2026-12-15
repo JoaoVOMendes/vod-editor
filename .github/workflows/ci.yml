@@ -43,5 +43,4 @@ jobs:
         run: npm ci
 
       - name: Run test suite
-        shell: bash
-        run: npm test
+        run: node --test tests
