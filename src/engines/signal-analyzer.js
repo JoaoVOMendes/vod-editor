@@ -286,9 +286,39 @@ function detectSignalPeaks(audioRms, sceneScore, combinedEnergy, minDistanceSec 
 }
 
 /**
+ * Detects contiguous low-energy silence intervals (>= minSilenceSec) from per-second audio RMS values.
+ */
+export function detectSilenceIntervals(audioRms, { rmsThreshold = 0.015, minSilenceSec = 2 } = {}) {
+  if (!Array.isArray(audioRms) || audioRms.length === 0) return [];
+  const safeThreshold = Number.isFinite(rmsThreshold) ? rmsThreshold : 0.015;
+  const safeMinSec = Math.max(1, Number(minSilenceSec) || 2);
+  const intervals = [];
+  let runStart = null;
+
+  for (let i = 0; i <= audioRms.length; i += 1) {
+    const isSilent = i < audioRms.length && (Number(audioRms[i]) || 0) <= safeThreshold;
+    if (isSilent && runStart === null) {
+      runStart = i;
+    } else if (!isSilent && runStart !== null) {
+      const duration = i - runStart;
+      if (duration >= safeMinSec) {
+        intervals.push({ start: runStart, end: i, duration });
+      }
+      runStart = null;
+    }
+  }
+
+  return intervals;
+}
+
+/**
  * Analyzes audio RMS bursts and visual scene transitions per second across a VOD.
  */
-export async function analyzeVideoSignals(videoPath, durationSec, { onProgress, sceneThreshold = 0.22 } = {}) {
+export async function analyzeVideoSignals(
+  videoPath,
+  durationSec,
+  { onProgress, sceneThreshold = 0.22, silenceThreshold = 0.015, minSilenceSec = 2 } = {}
+) {
   let effectiveDuration = Number(durationSec);
   if (!Number.isFinite(effectiveDuration) || effectiveDuration <= 0) {
     effectiveDuration = await probeDurationFallback(videoPath);
@@ -320,6 +350,10 @@ export async function analyzeVideoSignals(videoPath, durationSec, { onProgress, 
   }
 
   const peaks = detectSignalPeaks(audioRms, sceneScore, combinedEnergy);
+  const silenceIntervals = detectSilenceIntervals(rawAudio, {
+    rmsThreshold: silenceThreshold,
+    minSilenceSec,
+  });
   onProgress?.({ stage: 'signals-done', percent: 100 });
 
   return {
@@ -328,5 +362,6 @@ export async function analyzeVideoSignals(videoPath, durationSec, { onProgress, 
     sceneScore,
     combinedEnergy,
     peaks,
+    silenceIntervals,
   };
 }
