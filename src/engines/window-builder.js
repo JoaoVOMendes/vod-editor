@@ -1,3 +1,6 @@
+import { config } from '../config.js';
+import { detectSilenceIntervals } from './signal-analyzer.js';
+
 const TRANSCRIPT_INTEREST_TERMS = [
   'matei', 'abate', 'kill', 'triple', 'quadra', 'penta', 'ace', 'headshot', 'hs', 'capa',
   'deitei', 'levei', 'eliminei', 'morri', 'matou', 'tomei', 'fui de base', 'rip', 'roubado',
@@ -249,6 +252,95 @@ function enrichWindow(bounds, anchor, signals, transcript) {
 }
 
 /**
+ * Trims leading/trailing silence and marks internal long pauses for a candidate [start, end] window.
+ */
+export function trimWindowSilence({
+  start,
+  end,
+  peakTime,
+  minDuration = 60,
+  silenceIntervals = [],
+  padSec = 1,
+  minPauseSec = 2,
+}) {
+  const origStart = Number(start) || 0;
+  const origEnd = Math.max(origStart, Number(end) || 0);
+  const safePad = Math.max(0, Number(padSec) || 0);
+  const safeMinPause = Math.max(1, Number(minPauseSec) || 2);
+  const safePeak = clamp(Number.isFinite(peakTime) ? peakTime : (origStart + origEnd) / 2, origStart, origEnd);
+  const minFloor = Math.min(Math.max(5, Number(minDuration) || 10), 10);
+
+  if (!Array.isArray(silenceIntervals) || silenceIntervals.length === 0 || origEnd - origStart <= minFloor) {
+    return {
+      start: round2(origStart),
+      end: round2(origEnd),
+      trimmedSilenceSec: 0,
+      activeSegments: [{ start: round2(origStart), end: round2(origEnd) }],
+    };
+  }
+
+  let newStart = origStart;
+  let newEnd = origEnd;
+
+  const sorted = silenceIntervals
+    .map((s) => ({ start: Number(s.start) || 0, end: Number(s.end) || 0 }))
+    .filter((s) => s.end > origStart && s.start < origEnd && s.end - s.start >= safeMinPause)
+    .sort((a, b) => a.start - b.start);
+
+  // Trim leading silence overlapping window start without crossing peakTime or minFloor.
+  for (const s of sorted) {
+    if (s.start <= newStart + 0.5 && s.end > newStart && s.end <= safePeak - safePad) {
+      const candidate = Math.min(s.end - safePad, newEnd - minFloor, safePeak - safePad);
+      if (candidate - newStart >= safeMinPause) {
+        newStart = candidate;
+      }
+    }
+  }
+
+  // Trim trailing silence overlapping window end without crossing peakTime or minFloor.
+  for (let i = sorted.length - 1; i >= 0; i -= 1) {
+    const s = sorted[i];
+    if (s.end >= newEnd - 0.5 && s.start < newEnd && s.start >= safePeak + safePad) {
+      const candidate = Math.max(s.start + safePad, newStart + minFloor, safePeak + safePad);
+      if (newEnd - candidate >= safeMinPause) {
+        newEnd = candidate;
+      }
+    }
+  }
+
+  // Build activeSegments by splitting out remaining internal pauses inside (newStart, newEnd).
+  const activeSegments = [];
+  let cursor = newStart;
+  let internalTrimmed = 0;
+
+  for (const s of sorted) {
+    const cutStart = Math.max(cursor, s.start + safePad);
+    const cutEnd = Math.min(newEnd, s.end - safePad);
+    if (cutEnd - cutStart >= safeMinPause) {
+      if (cutStart > cursor) {
+        activeSegments.push({ start: round2(cursor), end: round2(cutStart) });
+      }
+      internalTrimmed += cutEnd - cutStart;
+      cursor = cutEnd;
+    }
+  }
+  if (cursor < newEnd) {
+    activeSegments.push({ start: round2(cursor), end: round2(newEnd) });
+  }
+  if (activeSegments.length === 0) {
+    activeSegments.push({ start: round2(newStart), end: round2(newEnd) });
+  }
+
+  const edgeTrimmed = Math.max(0, newStart - origStart) + Math.max(0, origEnd - newEnd);
+  return {
+    start: round2(newStart),
+    end: round2(newEnd),
+    trimmedSilenceSec: round2(edgeTrimmed + internalTrimmed),
+    activeSegments,
+  };
+}
+
+/**
  * Builds deduplicated candidate clip windows around signal peaks and transcript highlights.
  */
 export function buildCandidateWindows({
@@ -258,6 +350,9 @@ export function buildCandidateWindows({
   minDuration = 60,
   maxDuration = 120,
   maxClips = 12,
+  trimSilence = config.DEFAULT_TRIM_SILENCE,
+  silenceRmsThreshold = config.SILENCE_RMS_THRESHOLD,
+  minSilenceSec = config.MIN_SILENCE_SEC,
 }) {
   const totalDuration = Number(duration);
   if (!Number.isFinite(totalDuration) || totalDuration <= 0) {
@@ -267,14 +362,40 @@ export function buildCandidateWindows({
   const safeMin = Math.max(5, Number(minDuration) || 60);
   const safeMax = Math.max(safeMin, Number(maxDuration) || 120);
   const limit = Math.max(1, Number(maxClips) || 12);
+  const shouldTrim = Boolean(trimSilence);
+  const silenceIntervals = shouldTrim
+    ? (Array.isArray(signals?.silenceIntervals)
+        ? signals.silenceIntervals
+        : detectSilenceIntervals(signals?.audioRms || [], {
+            rmsThreshold: silenceRmsThreshold,
+            minSilenceSec,
+          }))
+    : [];
 
   const anchors = collectAnchors(totalDuration, signals, transcript, limit);
   const rawWindows = [];
 
   for (const anchor of anchors) {
-    const bounds = buildWindowAroundPeak(anchor.time, totalDuration, transcript, safeMin, safeMax);
-    if (bounds.end - bounds.start <= 0) continue;
-    rawWindows.push(enrichWindow(bounds, anchor, signals, transcript));
+    const baseBounds = buildWindowAroundPeak(anchor.time, totalDuration, transcript, safeMin, safeMax);
+    if (baseBounds.end - baseBounds.start <= 0) continue;
+
+    if (shouldTrim) {
+      const trimmed = trimWindowSilence({
+        start: baseBounds.start,
+        end: baseBounds.end,
+        peakTime: anchor.time,
+        minDuration: safeMin,
+        silenceIntervals,
+        minPauseSec: minSilenceSec,
+      });
+      const win = enrichWindow({ start: trimmed.start, end: trimmed.end }, anchor, signals, transcript);
+      win.trimSilence = true;
+      win.trimmedSilenceSec = trimmed.trimmedSilenceSec;
+      win.activeSegments = trimmed.activeSegments;
+      rawWindows.push(win);
+    } else {
+      rawWindows.push(enrichWindow(baseBounds, anchor, signals, transcript));
+    }
   }
 
   // Greedy NMS deduplication by priority descending, rejecting > 40% IoU overlaps.

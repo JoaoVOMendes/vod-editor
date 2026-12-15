@@ -4,9 +4,10 @@ import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
+import { resolveTrimSilence } from '../src/config.js';
 import { generateDemoVod } from '../src/engines/vod-ingestor.js';
-import { analyzeVideoSignals } from '../src/engines/signal-analyzer.js';
-import { buildCandidateWindows } from '../src/engines/window-builder.js';
+import { analyzeVideoSignals, detectSilenceIntervals } from '../src/engines/signal-analyzer.js';
+import { buildCandidateWindows, trimWindowSilence } from '../src/engines/window-builder.js';
 import { detectHighlights } from '../src/engines/highlight-engine.js';
 
 describe('Signal analysis, candidate windows & highlight detection', () => {
@@ -129,5 +130,76 @@ describe('Signal analysis, candidate windows & highlight detection', () => {
       topClip.start <= 87 && topClip.end >= 82,
       `Expected top suggestion clip [${topClip.start}, ${topClip.end}] to cover the "morri" / "rindo" segment (~82-94s)`
     );
+  });
+
+  it('detectSilenceIntervals and resolveTrimSilence detect pauses and --trim-silence option', () => {
+    assert.equal(resolveTrimSilence(['node', 'cli.js', '--trim-silence'], {}), true);
+    assert.equal(resolveTrimSilence(['node', 'cli.js'], { VOD_TRIM_SILENCE: 'true' }), true);
+    assert.equal(resolveTrimSilence(['node', 'cli.js'], {}), false);
+
+    assert.ok(Array.isArray(demoSignals.silenceIntervals));
+
+    const rms = [
+      0.002, 0.003, 0.001, 0.004, // 0..4 (4s silence)
+      0.2, 0.3, 0.01, 0.25,       // 4..8 (1s dip at 6 ignored)
+      0.005, 0.005, 0.005,        // 8..11 (3s silence)
+      0.4,
+    ];
+    const intervals = detectSilenceIntervals(rms, { rmsThreshold: 0.015, minSilenceSec: 2 });
+    assert.deepEqual(intervals, [
+      { start: 0, end: 4, duration: 4 },
+      { start: 8, end: 11, duration: 3 },
+    ]);
+  });
+
+  it('buildCandidateWindows with trimSilence trims edge silence and marks internal pauses', () => {
+    const audioRms = new Array(120).fill(0.4);
+    // Leading silence [0..32], internal pause [62..70], trailing silence [80..120]
+    for (let i = 0; i < 32; i += 1) audioRms[i] = 0.005;
+    for (let i = 62; i < 70; i += 1) audioRms[i] = 0.005;
+    for (let i = 80; i < 120; i += 1) audioRms[i] = 0.005;
+    audioRms[56] = 0.95;
+
+    const signals = {
+      stepSec: 1,
+      audioRms,
+      sceneScore: new Array(120).fill(0),
+      combinedEnergy: audioRms,
+      peaks: [{ time: 56, audio: 0.95, scene: 0, score: 0.95 }],
+    };
+
+    const untrimmed = buildCandidateWindows({
+      duration: 120,
+      signals,
+      minDuration: 60,
+      maxDuration: 120,
+      maxClips: 5,
+      trimSilence: false,
+    });
+    assert.equal(untrimmed.length, 1);
+    assert.equal(untrimmed[0].trimSilence, undefined);
+
+    const trimmed = buildCandidateWindows({
+      duration: 120,
+      signals,
+      minDuration: 60,
+      maxDuration: 120,
+      maxClips: 5,
+      trimSilence: true,
+    });
+    assert.equal(trimmed.length, 1);
+    assert.equal(trimmed[0].trimSilence, true);
+    assert.ok(trimmed[0].start >= 30 && trimmed[0].start <= 32, `Expected trimmed start near 31, got ${trimmed[0].start}`);
+    assert.ok(trimmed[0].end >= 80 && trimmed[0].end <= 82, `Expected trimmed end near 81, got ${trimmed[0].end}`);
+    assert.ok(trimmed[0].duration < untrimmed[0].duration);
+    assert.ok(trimmed[0].trimmedSilenceSec > 20);
+    assert.equal(trimmed[0].activeSegments.length, 2);
+    assert.ok(trimmed[0].activeSegments[0].end <= 64);
+    assert.ok(trimmed[0].activeSegments[1].start >= 68);
+
+    // Direct helper check with empty silence intervals returns intact bounds
+    const intact = trimWindowSilence({ start: 10, end: 40, peakTime: 25, silenceIntervals: [] });
+    assert.equal(intact.trimmedSilenceSec, 0);
+    assert.deepEqual(intact.activeSegments, [{ start: 10, end: 40 }]);
   });
 });

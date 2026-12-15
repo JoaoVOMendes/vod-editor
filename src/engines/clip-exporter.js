@@ -2,8 +2,67 @@ import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { config, resolveVideoEncoder } from '../config.js';
 import { writeAssFile } from './subtitle-builder.js';
 import { probeVideo } from './vod-ingestor.js';
+
+const VIDEO_ENCODER_ARGS = {
+  libx264: ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '21', '-pix_fmt', 'yuv420p'],
+  h264_nvenc: ['-c:v', 'h264_nvenc', '-preset', 'p4', '-rc', 'vbr', '-cq', '21', '-pix_fmt', 'yuv420p'],
+  h264_amf: ['-c:v', 'h264_amf', '-quality', 'balanced', '-rc', 'cqp', '-qp_i', '21', '-qp_p', '21', '-pix_fmt', 'yuv420p'],
+};
+
+export function buildVideoEncoderArgs(encoder) {
+  const resolved = resolveVideoEncoder(encoder);
+  return [...VIDEO_ENCODER_ARGS[resolved]];
+}
+
+export function buildFfmpegExportArgs({
+  videoPath,
+  start,
+  clipDuration,
+  filterConfig,
+  hasAudio,
+  fileName,
+  videoEncoder,
+}) {
+  const resolvedEncoder = resolveVideoEncoder(
+    videoEncoder ?? process.env.VOD_VIDEO_ENCODER ?? config.VIDEO_ENCODER
+  );
+
+  const args = [
+    '-y',
+    '-ss', String(start),
+    '-i', path.resolve(videoPath),
+    '-t', String(clipDuration),
+  ];
+
+  if (filterConfig.isComplex) {
+    args.push('-filter_complex', filterConfig.filter, '-map', '[vout]');
+    if (hasAudio) {
+      args.push('-map', '0:a:0?');
+    }
+  } else {
+    args.push('-vf', filterConfig.filter);
+  }
+
+  args.push(...buildVideoEncoderArgs(resolvedEncoder));
+
+  if (hasAudio) {
+    args.push('-c:a', 'aac', '-b:a', '160k');
+  } else {
+    args.push('-an');
+  }
+
+  args.push(
+    '-movflags', '+faststart',
+    '-progress', 'pipe:1',
+    '-nostats',
+    fileName
+  );
+
+  return { args, videoEncoder: resolvedEncoder };
+}
 
 const CAM_REGION_BOXES = {
   'top-left': { x: 0.02, y: 0.02, w: 0.25, h: 0.26 },
@@ -246,41 +305,15 @@ export async function exportClip({ videoPath, clip, outDir, onProgress }) {
       assFileName,
     });
 
-    const args = [
-      '-y',
-      '-ss', String(start),
-      '-i', path.resolve(videoPath),
-      '-t', String(clipDuration),
-    ];
-
-    if (filterConfig.isComplex) {
-      args.push('-filter_complex', filterConfig.filter, '-map', '[vout]');
-      if (probe.hasAudio) {
-        args.push('-map', '0:a:0?');
-      }
-    } else {
-      args.push('-vf', filterConfig.filter);
-    }
-
-    args.push(
-      '-c:v', 'libx264',
-      '-preset', 'veryfast',
-      '-crf', '21',
-      '-pix_fmt', 'yuv420p'
-    );
-
-    if (probe.hasAudio) {
-      args.push('-c:a', 'aac', '-b:a', '160k');
-    } else {
-      args.push('-an');
-    }
-
-    args.push(
-      '-movflags', '+faststart',
-      '-progress', 'pipe:1',
-      '-nostats',
-      fileName
-    );
+    const { args, videoEncoder } = buildFfmpegExportArgs({
+      videoPath,
+      start,
+      clipDuration,
+      filterConfig,
+      hasAudio: probe.hasAudio,
+      fileName,
+      videoEncoder: clip.videoEncoder,
+    });
 
     onProgress?.(0);
     await runFfmpeg({ args, cwd: outDir, clipDuration, onProgress });
@@ -305,6 +338,7 @@ export async function exportClip({ videoPath, clip, outDir, onProgress }) {
       filePath: outPath,
       fileName,
       preset,
+      videoEncoder,
       captionStyle,
       burnCaptions,
       duration: outDuration,

@@ -1,0 +1,70 @@
+services:
+  vod-editor:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: vod-editor:latest
+    container_name: vod-editor-cpu
+    profiles: ["cpu"]
+    ports:
+      - "${PORT:-3470}:3470"
+    environment:
+      PORT: "3470"
+      VOD_DATA_DIR: /data
+      VOD_DIR: /vods
+      VOD_PYTHON: /opt/venv/bin/python
+      OLLAMA_URL: "${OLLAMA_URL:-http://host.docker.internal:11434}"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+      WHISPER_MODEL: "${WHISPER_MODEL:-small}"
+      WHISPER_LANGUAGE: "${WHISPER_LANGUAGE:-pt}"
+    volumes:
+      - ./data:/data
+      - ./vods:/vods
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+
+  vod-editor-gpu:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: vod-editor:latest
+    container_name: vod-editor-gpu
+    profiles: ["gpu"]
+    ports:
+      - "${PORT:-3470}:3470"
+    environment:
+      PORT: "3470"
+      VOD_DATA_DIR: /data
+      VOD_DIR: /vods
+      VOD_PYTHON: /opt/venv/bin/python
+      OLLAMA_URL: "${OLLAMA_URL:-http://host.docker.internal:11434}"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+      WHISPER_MODEL: "${WHISPER_MODEL:-small}"
+      WHISPER_LANGUAGE: "${WHISPER_LANGUAGE:-pt}"
+    volumes:
+      - ./data:/data
+      - ./vods:/vods
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu, video]
+    restart: unless-stopped
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: vod-editor-ollama
+    profiles: ["local-ai"]
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_models:/root/.ollama
+    restart: unless-stopped
+
+volumes:
+  ollama_models:
