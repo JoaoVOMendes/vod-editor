@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { config, resolveVideoEncoder, SUPPORTED_VIDEO_ENCODERS } from '../config.js';
-import { writeAssFile } from './subtitle-builder.js';
+import { writeAssFile, writeSrtFile } from './subtitle-builder.js';
 import { probeVideo } from './vod-ingestor.js';
 
 const VIDEO_ENCODER_ARGS = {
@@ -315,9 +315,9 @@ function runFfmpeg({ args, cwd, clipDuration, onProgress }) {
 }
 
 /**
- * Exports a single clip to MP4 using FFmpeg with framing preset and optional ASS captions.
+ * Exports a single clip to MP4 using FFmpeg with framing preset, optional ASS burn-in, and optional SRT sidecar.
  */
-export async function exportClip({ videoPath, clip, outDir, onProgress }) {
+export async function exportClip({ videoPath, clip, outDir, exportSrt: exportSrtOption, onProgress }) {
   if (!videoPath) throw new Error('videoPath é obrigatório para exportClip.');
   if (!clip || typeof clip !== 'object') throw new Error('clip é obrigatório para exportClip.');
   if (!outDir) throw new Error('outDir é obrigatório para exportClip.');
@@ -334,7 +334,9 @@ export async function exportClip({ videoPath, clip, outDir, onProgress }) {
   const probe = await probeVideo(videoPath);
   const preset = clip.exportPreset || 'split-cam';
   const captionStyle = clip.captionStyle || 'reels-pop';
-  const burnCaptions = Boolean(clip.burnCaptions && Array.isArray(clip.captions) && clip.captions.length > 0);
+  const hasCaptions = Array.isArray(clip.captions) && clip.captions.length > 0;
+  const burnCaptions = Boolean(clip.burnCaptions && hasCaptions);
+  const exportSrt = Boolean((clip.exportSrt ?? exportSrtOption) && hasCaptions);
   const targetDims = computeTargetDimensions(preset, probe.width, probe.height);
 
   const ts = Date.now();
@@ -345,6 +347,8 @@ export async function exportClip({ videoPath, clip, outDir, onProgress }) {
     ? `${safeTitle}_${preset}_${ts}.mp4`
     : `${safeId}_${preset}_${ts}.mp4`;
   const outPath = path.join(outDir, fileName);
+  const srtFileName = exportSrt ? fileName.replace(/\.mp4$/i, '.srt') : null;
+  const srtPath = srtFileName ? path.join(outDir, srtFileName) : null;
 
   // CRITICAL WINDOWS GOTCHA: write .ass inside outDir and pass bare filename to ass= filter with cwd: outDir.
   const assFileName = burnCaptions ? `sub_${safeId}_${ts}.ass` : null;
@@ -356,6 +360,7 @@ export async function exportClip({ videoPath, clip, outDir, onProgress }) {
         style: captionStyle,
         width: targetDims.width,
         height: targetDims.height,
+        safeZone: clip.safeZone,
       });
     }
 
@@ -382,6 +387,10 @@ export async function exportClip({ videoPath, clip, outDir, onProgress }) {
     onProgress?.(0);
     await runFfmpeg({ args, cwd: outDir, clipDuration, onProgress });
 
+    if (exportSrt && srtPath) {
+      await writeSrtFile(clip.captions, srtPath);
+    }
+
     const stat = await fs.stat(outPath);
     let outProbe = targetDims;
     let outDuration = clipDuration;
@@ -405,6 +414,9 @@ export async function exportClip({ videoPath, clip, outDir, onProgress }) {
       videoEncoder,
       captionStyle,
       burnCaptions,
+      exportSrt,
+      srtPath: srtPath ?? null,
+      srtFileName: srtFileName ?? null,
       duration: outDuration,
       width: outProbe.width,
       height: outProbe.height,

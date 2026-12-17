@@ -10,6 +10,9 @@ import { generateDemoVod, probeVideo } from '../src/engines/vod-ingestor.js';
 import {
   sliceCaptionsForClip,
   buildAssSubtitles,
+  buildSrtSubtitles,
+  formatSrtTime,
+  SAFE_ZONE_PRESETS,
 } from '../src/engines/subtitle-builder.js';
 import {
   buildFfmpegExportArgs,
@@ -86,6 +89,37 @@ describe('Subtitle slicing & ASS generation', () => {
     assert.ok(minimalAss.includes('Style: CleanMinimal'));
     assert.ok(minimalAss.includes('Dialogue:'));
   });
+
+  it('buildAssSubtitles applies safeZone presets (tiktok, shorts, reels) and ignores unknown values', () => {
+    const captions = [{ start: 0, end: 2, text: 'Safe zone test caption' }];
+
+    const tiktokAss = buildAssSubtitles(captions, { style: 'reels-pop', safeZone: 'tiktok' });
+    assert.ok(tiktokAss.includes(`,2,${SAFE_ZONE_PRESETS.tiktok.marginLR},${SAFE_ZONE_PRESETS.tiktok.marginLR},${SAFE_ZONE_PRESETS.tiktok.marginV},1`));
+
+    const shortsAss = buildAssSubtitles(captions, { style: 'reels-pop', safeZone: 'SHORTS' });
+    assert.ok(shortsAss.includes(`,2,${SAFE_ZONE_PRESETS.shorts.marginLR},${SAFE_ZONE_PRESETS.shorts.marginLR},${SAFE_ZONE_PRESETS.shorts.marginV},1`));
+
+    const reelsAss = buildAssSubtitles(captions, { style: 'clean-minimal', safeZone: 'reels' });
+    assert.ok(reelsAss.includes(`,2,${SAFE_ZONE_PRESETS.reels.marginLR},${SAFE_ZONE_PRESETS.reels.marginLR},${SAFE_ZONE_PRESETS.reels.marginV},1`));
+
+    const unknownAss = buildAssSubtitles(captions, { style: 'reels-pop', safeZone: 'unknown-platform' });
+    assert.ok(unknownAss.includes(',2,72,72,260,1'));
+  });
+
+  it('buildSrtSubtitles formats deterministic SRT cues and timestamps', () => {
+    assert.equal(formatSrtTime(0), '00:00:00,000');
+    assert.equal(formatSrtTime(65.432), '00:01:05,432');
+
+    const srt = buildSrtSubtitles([
+      { start: 0, end: 1.5, text: 'First   line' },
+      { start: 1.5, end: 3.25, text: 'Second line' },
+      { start: 4, end: 5, text: '   ' },
+    ]);
+    assert.equal(
+      srt,
+      '1\n00:00:00,000 --> 00:00:01,500\nFirst line\n\n2\n00:00:01,500 --> 00:00:03,250\nSecond line\n'
+    );
+  });
 });
 
 describe('FFmpeg clip-exporter (split-cam + ASS burn-in & blur-bg)', () => {
@@ -158,12 +192,43 @@ describe('FFmpeg clip-exporter (split-cam + ASS burn-in & blur-bg)', () => {
     });
 
     assert.ok(fs.existsSync(record.filePath));
+    assert.equal(record.exportSrt, false);
+    assert.equal(record.srtPath, null);
+    assert.equal(record.srtFileName, null);
     const probed = await probeVideo(record.filePath);
     assert.equal(probed.width, 1080);
     assert.equal(probed.height, 1920);
     assert.equal(probed.videoCodec, 'h264');
     assert.ok(probed.duration > 0);
     assert.ok(probed.fileSize > 10240);
+  });
+
+  it('exports optional .srt sidecar subtitle file when exportSrt: true', async () => {
+    const outDir = path.join(tmpDir, 'exports_srt');
+    const captions = sliceCaptionsForClip(transcript, 2, 7);
+    assert.ok(captions.length >= 1);
+
+    const record = await exportClip({
+      videoPath,
+      outDir,
+      clip: {
+        id: 'clip_srt_1',
+        title: 'Sidecar SRT Teste',
+        start: 2,
+        end: 7,
+        exportPreset: 'blur-bg',
+        burnCaptions: false,
+        exportSrt: true,
+        captions,
+      },
+    });
+
+    assert.ok(fs.existsSync(record.filePath));
+    assert.equal(record.exportSrt, true);
+    assert.ok(record.srtPath && fs.existsSync(record.srtPath));
+    assert.equal(record.srtFileName, record.fileName.replace(/\.mp4$/i, '.srt'));
+    const srtContent = await fsp.readFile(record.srtPath, 'utf8');
+    assert.equal(srtContent, buildSrtSubtitles(captions));
   });
 });
 

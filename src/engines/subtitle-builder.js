@@ -283,17 +283,84 @@ function buildKaraokeDialogueText(caption) {
   return parts.join(' ');
 }
 
+export const SAFE_ZONE_PRESETS = {
+  tiktok: { marginV: 460, marginLR: 120 },
+  shorts: { marginV: 380, marginLR: 100 },
+  reels: { marginV: 340, marginLR: 96 },
+};
+
+export function resolveSafeZone(safeZone) {
+  if (typeof safeZone !== 'string') return null;
+  const key = safeZone.trim().toLowerCase();
+  return SAFE_ZONE_PRESETS[key] || null;
+}
+
+/**
+ * Formats seconds into SRT timestamp format HH:MM:SS,mmm.
+ */
+export function formatSrtTime(seconds) {
+  const safe = Math.max(0, Number.isFinite(seconds) ? seconds : 0);
+  const totalMs = Math.round(safe * 1000);
+  const ms = totalMs % 1000;
+  const totalSec = Math.floor(totalMs / 1000);
+  const sec = totalSec % 60;
+  const totalMin = Math.floor(totalSec / 60);
+  const min = totalMin % 60;
+  const hours = Math.floor(totalMin / 60);
+
+  return `${String(hours).padStart(2, '0')}:${String(min).padStart(2, '0')}:${String(sec).padStart(2, '0')},${String(ms).padStart(3, '0')}`;
+}
+
+/**
+ * Generates a SubRip (.srt) subtitle document from clip-relative captions.
+ */
+export function buildSrtSubtitles(captions) {
+  const list = Array.isArray(captions) ? captions : [];
+  const blocks = [];
+  let index = 1;
+
+  for (const cap of list) {
+    if (!cap || typeof cap.text !== 'string') continue;
+    const rawStart = Number(cap.start);
+    const rawEnd = Number(cap.end);
+    if (!Number.isFinite(rawStart) || !Number.isFinite(rawEnd)) continue;
+
+    const text = cap.text.replace(/\r\n|\r/g, '\n').replace(/[ \t]+/g, ' ').trim();
+    if (!text) continue;
+
+    const start = Math.max(0, rawStart);
+    const end = Math.max(start + 0.05, rawEnd);
+    blocks.push(`${index}\n${formatSrtTime(start)} --> ${formatSrtTime(end)}\n${text}`);
+    index += 1;
+  }
+
+  return blocks.length > 0 ? `${blocks.join('\n\n')}\n` : '';
+}
+
+/**
+ * Writes UTF-8 .srt subtitle sidecar file to disk.
+ */
+export async function writeSrtFile(captions, outPath) {
+  const content = buildSrtSubtitles(captions);
+  await fs.mkdir(path.dirname(outPath), { recursive: true });
+  await fs.writeFile(outPath, content, 'utf8');
+  return outPath;
+}
+
 /**
  * Generates an Advanced SubStation Alpha (.ass) subtitle document.
  */
-export function buildAssSubtitles(captions, { style = 'reels-pop', width = 1080, height = 1920 } = {}) {
+export function buildAssSubtitles(captions, { style = 'reels-pop', width = 1080, height = 1920, safeZone = null } = {}) {
   const preset = STYLE_PRESETS[style] || STYLE_PRESETS['reels-pop'];
+  const zone = resolveSafeZone(safeZone);
   const scaleY = height / 1920;
   const scaleX = width / 1080;
 
   const fontSize = Math.max(28, Math.round(preset.baseFontSize * scaleY));
-  const marginV = Math.max(48, Math.round(preset.marginV * scaleY));
-  const marginLR = Math.max(36, Math.round(preset.marginLR * scaleX));
+  const baseMarginV = zone ? Math.max(preset.marginV, zone.marginV) : preset.marginV;
+  const baseMarginLR = zone ? Math.max(preset.marginLR, zone.marginLR) : preset.marginLR;
+  const marginV = Math.max(48, Math.round(baseMarginV * scaleY));
+  const marginLR = Math.max(36, Math.round(baseMarginLR * scaleX));
   const outline = Math.max(2, Math.round(preset.outline * Math.min(scaleX, scaleY, 1.2)));
 
   const header = [
