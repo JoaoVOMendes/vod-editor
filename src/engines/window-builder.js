@@ -415,3 +415,140 @@ export function buildCandidateWindows({
     ...win,
   }));
 }
+
+function parseMarkerTimestamp(raw) {
+  if (typeof raw === 'number') return Number.isFinite(raw) && raw >= 0 ? raw : null;
+  if (typeof raw !== 'string') return null;
+  const s = raw.trim();
+  if (!s) return null;
+  if (/^\d+(?:\.\d+)?$/.test(s)) return Number(s);
+  const m = s.match(/^(\d+):(\d{1,2})(?::(\d{1,2}(?:\.\d+)?))?$/);
+  if (!m) return null;
+  if (m[3] !== undefined) {
+    return Number(m[2]) < 60 && Number(m[3]) < 60 ? Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]) : null;
+  }
+  return Number(m[2]) < 60 ? Number(m[1]) * 60 + Number(m[2]) : null;
+}
+
+function extractRawMarkers(payload) {
+  if (Array.isArray(payload)) return { format: 'json', items: payload };
+  if (!payload || typeof payload !== 'object') return { format: 'json', items: [] };
+  if (Array.isArray(payload.data)) {
+    const items = payload.data.flatMap((e) => (
+      Array.isArray(e?.videos) ? e.videos.flatMap((v) => v?.markers || [])
+        : (Array.isArray(e?.markers) ? e.markers : (e && typeof e === 'object' ? [e] : []))
+    ));
+    return { format: 'twitch', items };
+  }
+  if (Array.isArray(payload.videos)) {
+    return { format: 'twitch', items: payload.videos.flatMap((v) => v?.markers || []) };
+  }
+  const list = payload.markers || payload.chapters || payload.events;
+  if (!Array.isArray(list)) return { format: 'json', items: [] };
+  const format = typeof payload.format === 'string' && payload.format.trim() ? payload.format.trim().toLowerCase() : 'obs';
+  return { format, items: list };
+}
+
+function normalizeMarkerItem(item, format) {
+  if (!item || typeof item !== 'object') return null;
+  const rawTime = item.position_seconds ?? item.timestamp ?? item.time ?? item.offset ?? item.start ?? item.sec ?? item.seconds;
+  let time = parseMarkerTimestamp(rawTime);
+  if (time === null) {
+    const ms = Number(item.offset_ms ?? item.time_ms ?? item.ms);
+    if (Number.isFinite(ms) && ms >= 0) time = ms / 1000;
+  }
+  if (time === null) return null;
+
+  const endVal = parseMarkerTimestamp(item.end);
+  const durVal = Number(item.duration ?? item.length);
+  const end = (endVal !== null && endVal > time)
+    ? endVal
+    : (Number.isFinite(durVal) && durVal > 0 ? time + durVal : null);
+
+  return {
+    time,
+    end,
+    label: String(item.description || item.label || item.title || item.name || item.note || item.text || item.comment || '').trim(),
+    category: String(item.category || item.type || item.kind || '').trim().toLowerCase(),
+    format: item.position_seconds !== undefined ? 'twitch' : format,
+  };
+}
+
+/**
+ * Converts OBS/Twitch JSON recording markers into bounded, enriched candidate clip windows.
+ */
+export function buildWindowsFromMarkers({
+  markers,
+  duration,
+  signals = null,
+  transcript = [],
+  minDuration = 30,
+  maxDuration = 120,
+  maxClips = 20,
+  trimSilence = config.DEFAULT_TRIM_SILENCE,
+  silenceRmsThreshold = config.SILENCE_RMS_THRESHOLD,
+  minSilenceSec = config.MIN_SILENCE_SEC,
+}) {
+  const totalDuration = Number(duration);
+  if (!Number.isFinite(totalDuration) || totalDuration <= 0) return [];
+
+  const { format, items } = extractRawMarkers(markers);
+  const normalized = items
+    .map((item) => normalizeMarkerItem(item, format))
+    .filter((m) => m !== null && m.time <= totalDuration + 5)
+    .map((m) => ({ ...m, time: clamp(m.time, 0, totalDuration) }));
+  if (normalized.length === 0) return [];
+
+  const safeMin = Math.max(5, Number(minDuration) || 30);
+  const safeMax = Math.max(safeMin, Number(maxDuration) || 120);
+  const limit = Math.max(1, Number(maxClips) || 20);
+  const shouldTrim = Boolean(trimSilence);
+  const silenceIntervals = shouldTrim
+    ? (Array.isArray(signals?.silenceIntervals)
+        ? signals.silenceIntervals
+        : (Array.isArray(signals?.audioRms)
+            ? detectSilenceIntervals(signals.audioRms, { rmsThreshold: silenceRmsThreshold, minSilenceSec })
+            : []))
+    : [];
+
+  const rawWindows = [];
+  for (const marker of normalized) {
+    let bounds = marker.end !== null && marker.end > marker.time + 1
+      ? {
+          start: round2(clamp(marker.time, 0, Math.max(0, totalDuration - 1))),
+          end: round2(clamp(marker.end, Math.min(totalDuration, marker.time + Math.min(5, totalDuration)), Math.min(totalDuration, marker.time + safeMax))),
+        }
+      : buildWindowAroundPeak(marker.time, totalDuration, transcript, safeMin, safeMax);
+    if (bounds.end - bounds.start <= 0) continue;
+
+    let trimInfo = null;
+    if (shouldTrim && silenceIntervals.length > 0) {
+      trimInfo = trimWindowSilence({
+        start: bounds.start,
+        end: bounds.end,
+        peakTime: marker.time,
+        minDuration: safeMin,
+        silenceIntervals,
+        minPauseSec: minSilenceSec,
+      });
+      bounds = { start: trimInfo.start, end: trimInfo.end };
+    }
+
+    const win = enrichWindow(bounds, { time: marker.time, priority: 1.0, source: 'marker' }, signals, transcript);
+    if (trimInfo) {
+      Object.assign(win, { trimSilence: true, trimmedSilenceSec: trimInfo.trimmedSilenceSec, activeSegments: trimInfo.activeSegments });
+    }
+    Object.assign(win, { markerLabel: marker.label, markerCategory: marker.category, markerFormat: marker.format, markerTime: round2(marker.time) });
+    rawWindows.push(win);
+  }
+
+  const kept = [];
+  for (const win of rawWindows) {
+    if (!kept.some((existing) => computeIoU(existing, win) > 0.5)) {
+      kept.push(win);
+      if (kept.length >= limit) break;
+    }
+  }
+  kept.sort((a, b) => a.start - b.start);
+  return kept.map((win, idx) => ({ windowIndex: idx, ...win }));
+}
