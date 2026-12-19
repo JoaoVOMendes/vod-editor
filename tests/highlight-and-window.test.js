@@ -4,11 +4,16 @@ import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
-import { resolveTrimSilence } from '../src/config.js';
+import {
+  DEFAULT_OLLAMA_TIMEOUT_MS,
+  resolveOllamaTimeoutMs,
+  resolveTrimSilence,
+} from '../src/config.js';
 import { generateDemoVod } from '../src/engines/vod-ingestor.js';
 import { analyzeVideoSignals, detectSilenceIntervals } from '../src/engines/signal-analyzer.js';
 import { buildCandidateWindows, trimWindowSilence } from '../src/engines/window-builder.js';
 import { detectHighlights } from '../src/engines/highlight-engine.js';
+import { analyzeWithOllama, parseLlmJsonResponse } from '../src/engines/llm-providers.js';
 
 describe('Signal analysis, candidate windows & highlight detection', () => {
   let tmpDir;
@@ -201,5 +206,94 @@ describe('Signal analysis, candidate windows & highlight detection', () => {
     const intact = trimWindowSilence({ start: 10, end: 40, peakTime: 25, silenceIntervals: [] });
     assert.equal(intact.trimmedSilenceSec, 0);
     assert.deepEqual(intact.activeSegments, [{ start: 10, end: 40 }]);
+  });
+
+  it('resolveOllamaTimeoutMs and parseLlmJsonResponse handle defaults and noisy markdown', () => {
+    assert.equal(resolveOllamaTimeoutMs(undefined), DEFAULT_OLLAMA_TIMEOUT_MS);
+    assert.equal(resolveOllamaTimeoutMs('bad'), DEFAULT_OLLAMA_TIMEOUT_MS);
+    assert.equal(resolveOllamaTimeoutMs('0'), DEFAULT_OLLAMA_TIMEOUT_MS);
+    assert.equal(resolveOllamaTimeoutMs('-10'), DEFAULT_OLLAMA_TIMEOUT_MS);
+    assert.equal(resolveOllamaTimeoutMs('12500'), 12500);
+
+    const noisy = 'Analise [Janela 0]:\n```json\n{"clips":[{"windowIndex":0,"title":"Clutch \\"final\\"","category":"clutch","score":91,"tags":["clutch"]}]}\n```\nObs [fim].';
+    const parsed = parseLlmJsonResponse(noisy);
+    assert.equal(parsed.length, 1);
+    assert.equal(parsed[0].title, 'Clutch "final"');
+    assert.equal(parsed[0].category, 'clutch');
+    assert.throws(() => parseLlmJsonResponse('{"clips":[{"windowIndex":0'), /Could not parse JSON/);
+    assert.throws(() => parseLlmJsonResponse('{"clips":[null]}'), /valid clip objects/);
+  });
+
+  it('detectHighlights with Ollama uses noisy JSON and falls back deterministically on malformed JSON or timeout', async () => {
+    const origFetch = globalThis.fetch;
+    const origEnv = process.env.VOD_OLLAMA_TIMEOUT_MS;
+    try {
+      globalThis.fetch = async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          message: { content: 'Notas [Janela 0]\n```json\n{"clips":[{"windowIndex":0,"title":"Jogada Ollama","category":"hype","score":88}]}\n```\nFim.' },
+        }),
+      });
+      const okRes = await detectHighlights({
+        videoPath: demoSource.filePath,
+        duration: demoSource.duration,
+        signals: demoSignals,
+        transcript: demoTranscript,
+        provider: 'ollama',
+        settings: { ollamaModel: 'llama3.1:8b' },
+      });
+      assert.equal(okRes.providerUsed, 'ollama');
+      assert.equal(okRes.fallbackReason, null);
+      assert.ok(okRes.clips.some((c) => c.title === 'Jogada Ollama'));
+
+      globalThis.fetch = async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ message: { content: 'Texto livre {"clips":[{"windowIndex":0,' } }),
+      });
+      const badRes = await detectHighlights({
+        videoPath: demoSource.filePath,
+        duration: demoSource.duration,
+        signals: demoSignals,
+        transcript: demoTranscript,
+        userPrompt: 'momentos que morri rindo',
+        provider: 'ollama',
+        settings: { ollamaModel: 'llama3.1:8b' },
+      });
+      assert.equal(badRes.providerUsed, 'heuristic');
+      assert.match(badRes.fallbackReason, /Ollama fallback:/);
+      assert.equal(badRes.clips[0].category, 'suggestion');
+
+      process.env.VOD_OLLAMA_TIMEOUT_MS = '25';
+      let aborted = false;
+      globalThis.fetch = (_url, opts) => new Promise((_res, rej) => {
+        opts.signal.addEventListener('abort', () => {
+          aborted = true;
+          rej(opts.signal.reason || new Error('aborted'));
+        });
+      });
+      await assert.rejects(
+        () => analyzeWithOllama({ model: 'llama3.1:8b', windows: [{ windowIndex: 0, start: 0, end: 60, duration: 60 }] }),
+        /timed out after 25ms/
+      );
+      assert.equal(aborted, true);
+
+      const timeoutRes = await detectHighlights({
+        videoPath: demoSource.filePath,
+        duration: demoSource.duration,
+        signals: demoSignals,
+        transcript: demoTranscript,
+        provider: 'ollama',
+        settings: { ollamaModel: 'llama3.1:8b' },
+      });
+      assert.equal(timeoutRes.providerUsed, 'heuristic');
+      assert.match(timeoutRes.fallbackReason, /Ollama fallback:.*25ms/);
+      assert.ok(timeoutRes.clips.length >= 1);
+    } finally {
+      globalThis.fetch = origFetch;
+      if (origEnv === undefined) delete process.env.VOD_OLLAMA_TIMEOUT_MS;
+      else process.env.VOD_OLLAMA_TIMEOUT_MS = origEnv;
+    }
   });
 });

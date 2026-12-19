@@ -10,11 +10,18 @@ import { generateDemoVod, probeVideo } from '../src/engines/vod-ingestor.js';
 import {
   sliceCaptionsForClip,
   buildAssSubtitles,
+  buildSrtSubtitles,
+  formatSrtTime,
+  SAFE_ZONE_PRESETS,
 } from '../src/engines/subtitle-builder.js';
 import {
+  EBU_R128_LOUDNORM_FILTER,
   buildFfmpegExportArgs,
+  buildTwitchClipperManifest,
   buildVideoEncoderArgs,
   exportClip,
+  exportTwitchClipperManifest,
+  getEncoderCapabilities,
 } from '../src/engines/clip-exporter.js';
 
 describe('Subtitle slicing & ASS generation', () => {
@@ -82,6 +89,37 @@ describe('Subtitle slicing & ASS generation', () => {
     const minimalAss = buildAssSubtitles(captions, { style: 'clean-minimal', width: 1080, height: 1920 });
     assert.ok(minimalAss.includes('Style: CleanMinimal'));
     assert.ok(minimalAss.includes('Dialogue:'));
+  });
+
+  it('buildAssSubtitles applies safeZone presets (tiktok, shorts, reels) and ignores unknown values', () => {
+    const captions = [{ start: 0, end: 2, text: 'Safe zone test caption' }];
+
+    const tiktokAss = buildAssSubtitles(captions, { style: 'reels-pop', safeZone: 'tiktok' });
+    assert.ok(tiktokAss.includes(`,2,${SAFE_ZONE_PRESETS.tiktok.marginLR},${SAFE_ZONE_PRESETS.tiktok.marginLR},${SAFE_ZONE_PRESETS.tiktok.marginV},1`));
+
+    const shortsAss = buildAssSubtitles(captions, { style: 'reels-pop', safeZone: 'SHORTS' });
+    assert.ok(shortsAss.includes(`,2,${SAFE_ZONE_PRESETS.shorts.marginLR},${SAFE_ZONE_PRESETS.shorts.marginLR},${SAFE_ZONE_PRESETS.shorts.marginV},1`));
+
+    const reelsAss = buildAssSubtitles(captions, { style: 'clean-minimal', safeZone: 'reels' });
+    assert.ok(reelsAss.includes(`,2,${SAFE_ZONE_PRESETS.reels.marginLR},${SAFE_ZONE_PRESETS.reels.marginLR},${SAFE_ZONE_PRESETS.reels.marginV},1`));
+
+    const unknownAss = buildAssSubtitles(captions, { style: 'reels-pop', safeZone: 'unknown-platform' });
+    assert.ok(unknownAss.includes(',2,72,72,260,1'));
+  });
+
+  it('buildSrtSubtitles formats deterministic SRT cues and timestamps', () => {
+    assert.equal(formatSrtTime(0), '00:00:00,000');
+    assert.equal(formatSrtTime(65.432), '00:01:05,432');
+
+    const srt = buildSrtSubtitles([
+      { start: 0, end: 1.5, text: 'First   line' },
+      { start: 1.5, end: 3.25, text: 'Second line' },
+      { start: 4, end: 5, text: '   ' },
+    ]);
+    assert.equal(
+      srt,
+      '1\n00:00:00,000 --> 00:00:01,500\nFirst line\n\n2\n00:00:01,500 --> 00:00:03,250\nSecond line\n'
+    );
   });
 });
 
@@ -155,12 +193,67 @@ describe('FFmpeg clip-exporter (split-cam + ASS burn-in & blur-bg)', () => {
     });
 
     assert.ok(fs.existsSync(record.filePath));
+    assert.equal(record.exportSrt, false);
+    assert.equal(record.srtPath, null);
+    assert.equal(record.srtFileName, null);
     const probed = await probeVideo(record.filePath);
     assert.equal(probed.width, 1080);
     assert.equal(probed.height, 1920);
     assert.equal(probed.videoCodec, 'h264');
     assert.ok(probed.duration > 0);
     assert.ok(probed.fileSize > 10240);
+  });
+
+  it('exports optional .srt sidecar subtitle file when exportSrt: true', async () => {
+    const outDir = path.join(tmpDir, 'exports_srt');
+    const captions = sliceCaptionsForClip(transcript, 2, 7);
+    assert.ok(captions.length >= 1);
+
+    const record = await exportClip({
+      videoPath,
+      outDir,
+      clip: {
+        id: 'clip_srt_1',
+        title: 'Sidecar SRT Teste',
+        start: 2,
+        end: 7,
+        exportPreset: 'blur-bg',
+        burnCaptions: false,
+        exportSrt: true,
+        captions,
+      },
+    });
+
+    assert.ok(fs.existsSync(record.filePath));
+    assert.equal(record.exportSrt, true);
+    assert.ok(record.srtPath && fs.existsSync(record.srtPath));
+    assert.equal(record.srtFileName, record.fileName.replace(/\.mp4$/i, '.srt'));
+    const srtContent = await fsp.readFile(record.srtPath, 'utf8');
+    assert.equal(srtContent, buildSrtSubtitles(captions));
+  });
+
+  it('normalizes audio with EBU R128 loudnorm when normalizeAudio: true', async () => {
+    const outDir = path.join(tmpDir, 'exports_loudnorm');
+    const record = await exportClip({
+      videoPath,
+      outDir,
+      clip: {
+        id: 'clip_loudnorm_1',
+        title: 'Loudnorm Teste',
+        start: 2,
+        end: 6,
+        exportPreset: 'blur-bg',
+        burnCaptions: false,
+        normalizeAudio: true,
+        captions: [],
+      },
+    });
+
+    assert.ok(fs.existsSync(record.filePath));
+    assert.equal(record.normalizeAudio, true);
+    const probed = await probeVideo(record.filePath);
+    assert.equal(probed.hasAudio, true);
+    assert.ok(probed.duration > 0);
   });
 });
 
@@ -230,6 +323,113 @@ describe('Video encoder selection & FFmpeg args generation', () => {
       } else {
         process.env.VOD_VIDEO_ENCODER = prevEncoder;
       }
+    }
+  });
+
+  it('summarizes GPU/CPU encoder capabilities deterministically', () => {
+    const cpuOnly = getEncoderCapabilities({ availableEncoders: ['libx264'], configuredEncoder: 'h264_nvenc' });
+    assert.equal(cpuOnly.configuredEncoder, 'h264_nvenc');
+    assert.equal(cpuOnly.configuredAvailable, false);
+    assert.equal(cpuOnly.gpuAvailable, false);
+    assert.equal(cpuOnly.recommendedEncoder, 'libx264');
+
+    const withNvenc = getEncoderCapabilities({
+      availableEncoders: ' V..... libx264 \n V....D h264_nvenc \n',
+      configuredEncoder: 'libx264',
+    });
+    assert.equal(withNvenc.gpuAvailable, true);
+    assert.deepEqual(withNvenc.gpuEncoders, ['h264_nvenc']);
+    assert.equal(withNvenc.recommendedEncoder, 'h264_nvenc');
+
+    const withAmf = getEncoderCapabilities({
+      availableEncoders: ['libx264', 'h264_nvenc', 'h264_amf'],
+      configuredEncoder: 'h264_amf',
+    });
+    assert.equal(withAmf.configuredAvailable, true);
+    assert.equal(withAmf.recommendedEncoder, 'h264_amf');
+    assert.equal(withAmf.encoders.find((e) => e.name === 'h264_amf')?.vendor, 'amd');
+  });
+
+  it('includes EBU R128 loudnorm -af filter only when normalizeAudio: true and hasAudio: true', () => {
+    assert.equal(EBU_R128_LOUDNORM_FILTER, 'loudnorm=I=-14:TP=-1.5:LRA=11');
+
+    const defaultResult = buildFfmpegExportArgs({
+      videoPath: 'demo.mp4',
+      start: 0,
+      clipDuration: 10,
+      filterConfig: { isComplex: false, filter: 'scale=1280:720' },
+      hasAudio: true,
+      fileName: 'out_default.mp4',
+    });
+    assert.ok(!defaultResult.args.includes('-af'));
+
+    const disabledResult = buildFfmpegExportArgs({
+      videoPath: 'demo.mp4',
+      start: 0,
+      clipDuration: 10,
+      filterConfig: { isComplex: false, filter: 'scale=1280:720' },
+      hasAudio: true,
+      fileName: 'out_disabled.mp4',
+      normalizeAudio: false,
+    });
+    assert.ok(!disabledResult.args.includes('-af'));
+
+    const normalizedResult = buildFfmpegExportArgs({
+      videoPath: 'demo.mp4',
+      start: 0,
+      clipDuration: 10,
+      filterConfig: { isComplex: true, filter: '[0:v]null[vout]' },
+      hasAudio: true,
+      fileName: 'out_norm.mp4',
+      normalizeAudio: true,
+    });
+    const afIdx = normalizedResult.args.indexOf('-af');
+    assert.notEqual(afIdx, -1);
+    assert.equal(normalizedResult.args[afIdx + 1], 'loudnorm=I=-14:TP=-1.5:LRA=11');
+
+    const noAudioResult = buildFfmpegExportArgs({
+      videoPath: 'demo.mp4',
+      start: 0,
+      clipDuration: 10,
+      filterConfig: { isComplex: false, filter: 'scale=1280:720' },
+      hasAudio: false,
+      fileName: 'out_muted.mp4',
+      normalizeAudio: true,
+    });
+    assert.ok(!noAudioResult.args.includes('-af'));
+    assert.ok(noAudioResult.args.includes('-an'));
+  });
+
+  it('builds and exports deterministic twitch-clipper compatible manifests', async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'vod-manifest-test-'));
+    try {
+      const project = {
+        id: 'proj_1',
+        title: 'Ranked Stream',
+        source: { filePath: 'vod.mp4' },
+        clips: [
+          { id: 'c1', title: 'Ace Clutch!', start: 10, end: 32.5, score: 91.6, category: 'clutch', exportPreset: 'split-cam' },
+          { id: 'c2', title: 'Skipped', start: 40, end: 50, selected: false },
+        ],
+        exports: [
+          { id: 'exp_1', clipId: 'c1', fileName: 'ace_clutch.mp4', preset: 'split-cam', videoEncoder: 'h264_nvenc', duration: 22.5, width: 1080, height: 1920, fileSize: 4096 },
+        ],
+      };
+      const { filePath, manifest } = await exportTwitchClipperManifest({
+        outDir: tmpDir,
+        project,
+        generatedAt: '2026-12-15T00:00:00.000Z',
+      });
+      assert.equal(manifest.schema, 'twitch-clipper.manifest.v1');
+      assert.equal(manifest.clipCount, 1);
+      assert.equal(manifest.clips[0].filename, 'ace_clutch.mp4');
+      assert.equal(manifest.clips[0].score, 92);
+      assert.equal(manifest.clips[0].triggerType, 'clutch');
+      assert.equal(manifest.clips[0].verticalExports[0].videoEncoder, 'h264_nvenc');
+      const disk = JSON.parse(await fsp.readFile(filePath, 'utf8'));
+      assert.deepEqual(disk, buildTwitchClipperManifest({ project, generatedAt: '2026-12-15T00:00:00.000Z' }));
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
     }
   });
 });

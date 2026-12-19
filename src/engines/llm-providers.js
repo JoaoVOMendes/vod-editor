@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { mkdir, readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
+import { config, resolveOllamaTimeoutMs } from '../config.js';
 
 const ALLOWED_CATEGORIES = new Set(['kill', 'death', 'funny', 'clutch', 'suggestion', 'hype']);
 
@@ -8,55 +9,92 @@ function normalizeBaseUrl(url, fallback) {
   return String(url || fallback).trim().replace(/\/+$/, '');
 }
 
+function extractClipList(parsed) {
+  if (Array.isArray(parsed)) return parsed;
+  if (Array.isArray(parsed?.clips)) return parsed.clips;
+  if (Array.isArray(parsed?.results)) return parsed.results;
+  if (Array.isArray(parsed?.windows)) return parsed.windows;
+  if (parsed && typeof parsed === 'object' && Number.isFinite(Number(parsed.windowIndex))) {
+    return [parsed];
+  }
+  return null;
+}
+
+function findBalancedJsonCandidates(text) {
+  const out = [];
+  for (let start = 0; start < text.length; start += 1) {
+    const ch0 = text[start];
+    if (ch0 !== '{' && ch0 !== '[') continue;
+    const stack = [ch0 === '{' ? '}' : ']'];
+    let inStr = false;
+    let esc = false;
+    for (let i = start + 1; i < text.length; i += 1) {
+      const ch = text[i];
+      if (inStr) {
+        if (esc) esc = false;
+        else if (ch === '\\') esc = true;
+        else if (ch === '"') inStr = false;
+        continue;
+      }
+      if (ch === '"') inStr = true;
+      else if (ch === '{' || ch === '[') stack.push(ch === '{' ? '}' : ']');
+      else if (ch === '}' || ch === ']') {
+        if (stack[stack.length - 1] !== ch) break;
+        stack.pop();
+        if (stack.length === 0) {
+          out.push(text.slice(start, i + 1));
+          start = i;
+          break;
+        }
+      }
+    }
+  }
+  return out;
+}
+
 /**
  * Strips markdown code fences and extracts a JSON array or object from raw LLM text.
  */
-function parseLlmJsonResponse(rawText) {
-  let cleaned = String(rawText || '').trim();
+export function parseLlmJsonResponse(rawText) {
+  const cleaned = String(rawText || '').trim();
   if (!cleaned) {
     throw new Error('Empty response from LLM provider');
   }
 
-  cleaned = cleaned
-    .replace(/^```(?:json)?\s*/i, '')
-    .replace(/\s*```$/i, '')
-    .trim();
-
-  let parsed = null;
-  try {
-    parsed = JSON.parse(cleaned);
-  } catch {
-    const arrStart = cleaned.indexOf('[');
-    const arrEnd = cleaned.lastIndexOf(']');
-    const objStart = cleaned.indexOf('{');
-    const objEnd = cleaned.lastIndexOf('}');
-
-    if (arrStart !== -1 && arrEnd > arrStart && (objStart === -1 || arrStart < objStart)) {
-      parsed = JSON.parse(cleaned.slice(arrStart, arrEnd + 1));
-    } else if (objStart !== -1 && objEnd > objStart) {
-      parsed = JSON.parse(cleaned.slice(objStart, objEnd + 1));
-    } else {
-      throw new Error('Could not parse JSON from LLM output');
-    }
+  const attempts = [cleaned];
+  for (const match of cleaned.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) {
+    const inner = match[1]?.trim();
+    if (inner) attempts.push(inner, ...findBalancedJsonCandidates(inner));
   }
+  attempts.push(...findBalancedJsonCandidates(cleaned));
 
-  const list = Array.isArray(parsed)
-    ? parsed
-    : Array.isArray(parsed?.clips)
-      ? parsed.clips
-      : Array.isArray(parsed?.results)
-        ? parsed.results
-        : Array.isArray(parsed?.windows)
-          ? parsed.windows
-          : parsed && typeof parsed === 'object' && Number.isFinite(Number(parsed.windowIndex))
-            ? [parsed]
-            : null;
+  let sawJsonWithoutClips = false;
+  let list = null;
+  for (const candidate of attempts) {
+    let parsed;
+    try {
+      parsed = JSON.parse(candidate);
+    } catch {
+      continue;
+    }
+    const extracted = extractClipList(parsed);
+    if (extracted) {
+      list = extracted;
+      break;
+    }
+    sawJsonWithoutClips = true;
+  }
 
   if (!list) {
-    throw new Error('LLM JSON does not contain a clip array');
+    throw new Error(sawJsonWithoutClips ? 'LLM JSON does not contain a clip array' : 'Could not parse JSON from LLM output');
   }
 
-  return list.map((item) => {
+  const validItems = list.filter((item) => item && typeof item === 'object' && !Array.isArray(item));
+  if (list.length > 0 && validItems.length === 0) {
+    throw new Error('LLM JSON does not contain valid clip objects');
+  }
+
+  return validItems.map((item) => {
     const rawCat = String(item.category || 'hype').toLowerCase().trim();
     const category = ALLOWED_CATEGORIES.has(rawCat) ? rawCat : 'hype';
     return {
@@ -201,37 +239,75 @@ export async function analyzeWithOllama({
   windows,
   userPrompt = '',
   categories = [],
+  timeoutMs,
 }) {
   if (!Array.isArray(windows) || windows.length === 0) return [];
   if (!model) throw new Error('Ollama model is required');
 
   const base = normalizeBaseUrl(ollamaUrl, 'http://127.0.0.1:11434');
   const prompt = buildAnalysisPrompt({ windows, userPrompt, categories });
+  const effectiveTimeoutMs = timeoutMs !== undefined
+    ? resolveOllamaTimeoutMs(timeoutMs)
+    : (process.env.VOD_OLLAMA_TIMEOUT_MS !== undefined
+      ? resolveOllamaTimeoutMs(process.env.VOD_OLLAMA_TIMEOUT_MS)
+      : config.OLLAMA_TIMEOUT_MS);
 
-  const res = await fetch(`${base}/api/chat`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      model,
-      stream: false,
-      format: 'json',
-      options: { temperature: 0.25 },
-      messages: [
-        { role: 'system', content: 'Você responde apenas em JSON válido seguindo exatamente o schema pedido.' },
-        { role: 'user', content: prompt },
-      ],
-    }),
-    signal: AbortSignal.timeout(90000),
+  const controller = new AbortController();
+  let timer;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error(`Ollama request timed out after ${effectiveTimeoutMs}ms`);
+      err.name = 'TimeoutError';
+      controller.abort(err);
+      reject(err);
+    }, effectiveTimeoutMs);
   });
 
-  if (!res.ok) {
-    const body = await res.text().catch(() => '');
-    throw new Error(`Ollama HTTP ${res.status}: ${body.slice(0, 200)}`);
-  }
+  const runRequest = async () => {
+    const res = await fetch(`${base}/api/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model,
+        stream: false,
+        format: 'json',
+        options: { temperature: 0.25 },
+        messages: [
+          { role: 'system', content: 'Você responde apenas em JSON válido seguindo exatamente o schema pedido.' },
+          { role: 'user', content: prompt },
+        ],
+      }),
+      signal: controller.signal,
+    });
 
-  const data = await res.json();
-  const content = data?.message?.content ?? data?.response ?? '';
-  return parseLlmJsonResponse(content);
+    if (!res.ok) {
+      const body = await res.text().catch(() => '');
+      throw new Error(`Ollama HTTP ${res.status}: ${body.slice(0, 200)}`);
+    }
+
+    let data;
+    try {
+      data = typeof res.json === 'function' ? await res.json() : JSON.parse(await res.text());
+    } catch {
+      throw new Error('Ollama returned malformed JSON envelope');
+    }
+
+    if (data?.error) {
+      throw new Error(`Ollama error: ${data.error}`);
+    }
+
+    const content = data?.message?.content ?? data?.response ?? '';
+    return parseLlmJsonResponse(content);
+  };
+
+  const requestPromise = runRequest();
+  requestPromise.catch(() => {});
+
+  try {
+    return await Promise.race([requestPromise, timeoutPromise]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
