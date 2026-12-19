@@ -15,6 +15,7 @@ import {
   SAFE_ZONE_PRESETS,
 } from '../src/engines/subtitle-builder.js';
 import {
+  EBU_R128_LOUDNORM_FILTER,
   buildFfmpegExportArgs,
   buildTwitchClipperManifest,
   buildVideoEncoderArgs,
@@ -230,6 +231,30 @@ describe('FFmpeg clip-exporter (split-cam + ASS burn-in & blur-bg)', () => {
     const srtContent = await fsp.readFile(record.srtPath, 'utf8');
     assert.equal(srtContent, buildSrtSubtitles(captions));
   });
+
+  it('normalizes audio with EBU R128 loudnorm when normalizeAudio: true', async () => {
+    const outDir = path.join(tmpDir, 'exports_loudnorm');
+    const record = await exportClip({
+      videoPath,
+      outDir,
+      clip: {
+        id: 'clip_loudnorm_1',
+        title: 'Loudnorm Teste',
+        start: 2,
+        end: 6,
+        exportPreset: 'blur-bg',
+        burnCaptions: false,
+        normalizeAudio: true,
+        captions: [],
+      },
+    });
+
+    assert.ok(fs.existsSync(record.filePath));
+    assert.equal(record.normalizeAudio, true);
+    const probed = await probeVideo(record.filePath);
+    assert.equal(probed.hasAudio, true);
+    assert.ok(probed.duration > 0);
+  });
 });
 
 describe('Video encoder selection & FFmpeg args generation', () => {
@@ -323,6 +348,56 @@ describe('Video encoder selection & FFmpeg args generation', () => {
     assert.equal(withAmf.configuredAvailable, true);
     assert.equal(withAmf.recommendedEncoder, 'h264_amf');
     assert.equal(withAmf.encoders.find((e) => e.name === 'h264_amf')?.vendor, 'amd');
+  });
+
+  it('includes EBU R128 loudnorm -af filter only when normalizeAudio: true and hasAudio: true', () => {
+    assert.equal(EBU_R128_LOUDNORM_FILTER, 'loudnorm=I=-14:TP=-1.5:LRA=11');
+
+    const defaultResult = buildFfmpegExportArgs({
+      videoPath: 'demo.mp4',
+      start: 0,
+      clipDuration: 10,
+      filterConfig: { isComplex: false, filter: 'scale=1280:720' },
+      hasAudio: true,
+      fileName: 'out_default.mp4',
+    });
+    assert.ok(!defaultResult.args.includes('-af'));
+
+    const disabledResult = buildFfmpegExportArgs({
+      videoPath: 'demo.mp4',
+      start: 0,
+      clipDuration: 10,
+      filterConfig: { isComplex: false, filter: 'scale=1280:720' },
+      hasAudio: true,
+      fileName: 'out_disabled.mp4',
+      normalizeAudio: false,
+    });
+    assert.ok(!disabledResult.args.includes('-af'));
+
+    const normalizedResult = buildFfmpegExportArgs({
+      videoPath: 'demo.mp4',
+      start: 0,
+      clipDuration: 10,
+      filterConfig: { isComplex: true, filter: '[0:v]null[vout]' },
+      hasAudio: true,
+      fileName: 'out_norm.mp4',
+      normalizeAudio: true,
+    });
+    const afIdx = normalizedResult.args.indexOf('-af');
+    assert.notEqual(afIdx, -1);
+    assert.equal(normalizedResult.args[afIdx + 1], 'loudnorm=I=-14:TP=-1.5:LRA=11');
+
+    const noAudioResult = buildFfmpegExportArgs({
+      videoPath: 'demo.mp4',
+      start: 0,
+      clipDuration: 10,
+      filterConfig: { isComplex: false, filter: 'scale=1280:720' },
+      hasAudio: false,
+      fileName: 'out_muted.mp4',
+      normalizeAudio: true,
+    });
+    assert.ok(!noAudioResult.args.includes('-af'));
+    assert.ok(noAudioResult.args.includes('-an'));
   });
 
   it('builds and exports deterministic twitch-clipper compatible manifests', async () => {

@@ -12,9 +12,20 @@ const VIDEO_ENCODER_ARGS = {
   h264_amf: ['-c:v', 'h264_amf', '-quality', 'balanced', '-rc', 'cqp', '-qp_i', '21', '-qp_p', '21', '-pix_fmt', 'yuv420p'],
 };
 
+export const EBU_R128_LOUDNORM_FILTER = 'loudnorm=I=-14:TP=-1.5:LRA=11';
+
 export function buildVideoEncoderArgs(encoder) {
   const resolved = resolveVideoEncoder(encoder);
   return [...VIDEO_ENCODER_ARGS[resolved]];
+}
+
+function appendAudioFilter(args, filter) {
+  const afIndex = args.indexOf('-af');
+  if (afIndex !== -1 && args[afIndex + 1]) {
+    args[afIndex + 1] = `${args[afIndex + 1]},${filter}`;
+    return;
+  }
+  args.push('-af', filter);
 }
 
 export function buildFfmpegExportArgs({
@@ -25,6 +36,7 @@ export function buildFfmpegExportArgs({
   hasAudio,
   fileName,
   videoEncoder,
+  normalizeAudio = false,
 }) {
   const resolvedEncoder = resolveVideoEncoder(
     videoEncoder ?? process.env.VOD_VIDEO_ENCODER ?? config.VIDEO_ENCODER
@@ -49,6 +61,9 @@ export function buildFfmpegExportArgs({
   args.push(...buildVideoEncoderArgs(resolvedEncoder));
 
   if (hasAudio) {
+    if (normalizeAudio) {
+      appendAudioFilter(args, EBU_R128_LOUDNORM_FILTER);
+    }
     args.push('-c:a', 'aac', '-b:a', '160k');
   } else {
     args.push('-an');
@@ -317,7 +332,14 @@ function runFfmpeg({ args, cwd, clipDuration, onProgress }) {
 /**
  * Exports a single clip to MP4 using FFmpeg with framing preset, optional ASS burn-in, and optional SRT sidecar.
  */
-export async function exportClip({ videoPath, clip, outDir, exportSrt: exportSrtOption, onProgress }) {
+export async function exportClip({
+  videoPath,
+  clip,
+  outDir,
+  exportSrt: exportSrtOption,
+  normalizeAudio: normalizeAudioOption,
+  onProgress,
+}) {
   if (!videoPath) throw new Error('videoPath é obrigatório para exportClip.');
   if (!clip || typeof clip !== 'object') throw new Error('clip é obrigatório para exportClip.');
   if (!outDir) throw new Error('outDir é obrigatório para exportClip.');
@@ -337,6 +359,7 @@ export async function exportClip({ videoPath, clip, outDir, exportSrt: exportSrt
   const hasCaptions = Array.isArray(clip.captions) && clip.captions.length > 0;
   const burnCaptions = Boolean(clip.burnCaptions && hasCaptions);
   const exportSrt = Boolean((clip.exportSrt ?? exportSrtOption) && hasCaptions);
+  const normalizeAudio = Boolean((clip.normalizeAudio ?? normalizeAudioOption) && probe.hasAudio);
   const targetDims = computeTargetDimensions(preset, probe.width, probe.height);
 
   const ts = Date.now();
@@ -382,6 +405,7 @@ export async function exportClip({ videoPath, clip, outDir, exportSrt: exportSrt
       hasAudio: probe.hasAudio,
       fileName,
       videoEncoder: clip.videoEncoder,
+      normalizeAudio,
     });
 
     onProgress?.(0);
@@ -415,6 +439,7 @@ export async function exportClip({ videoPath, clip, outDir, exportSrt: exportSrt
       captionStyle,
       burnCaptions,
       exportSrt,
+      normalizeAudio,
       srtPath: srtPath ?? null,
       srtFileName: srtFileName ?? null,
       duration: outDuration,
