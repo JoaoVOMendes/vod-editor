@@ -16,6 +16,7 @@ import {
 } from '../src/engines/subtitle-builder.js';
 import {
   EBU_R128_LOUDNORM_FILTER,
+  buildFfmpegChapterMetadata,
   buildFfmpegExportArgs,
   buildTwitchClipperManifest,
   buildVideoEncoderArgs,
@@ -23,6 +24,7 @@ import {
   exportTwitchClipperManifest,
   getEncoderCapabilities,
 } from '../src/engines/clip-exporter.js';
+import { createServer } from '../src/server.js';
 
 describe('Subtitle slicing & ASS generation', () => {
   const sampleTranscript = [
@@ -429,6 +431,67 @@ describe('Video encoder selection & FFmpeg args generation', () => {
       const disk = JSON.parse(await fsp.readFile(filePath, 'utf8'));
       assert.deepEqual(disk, buildTwitchClipperManifest({ project, generatedAt: '2026-12-15T00:00:00.000Z' }));
     } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('builds deterministic ;FFMETADATA1 chapters and serves GET /api/projects/:id/chapters', async () => {
+    const project = {
+      id: 'proj_chap',
+      title: 'Ranked; #1 = VOD',
+      clips: [
+        { id: 'c2', title: 'Final Clutch', start: 42.5, end: 55.25, selected: true },
+        { id: 'c1', title: 'Opening = Ace; #1', start: 10.0, end: 22.5, selected: true },
+        { id: 'c3', title: 'Hidden Clip', start: 60.0, end: 70.0, selected: false },
+      ],
+    };
+
+    const selectedOnly = buildFfmpegChapterMetadata({ project });
+    assert.equal(
+      selectedOnly,
+      [
+        ';FFMETADATA1',
+        'title=Ranked\\; \\#1 \\= VOD',
+        '',
+        '[CHAPTER]',
+        'TIMEBASE=1/1000',
+        'START=10000',
+        'END=22500',
+        'title=Opening \\= Ace\\; \\#1',
+        '',
+        '[CHAPTER]',
+        'TIMEBASE=1/1000',
+        'START=42500',
+        'END=55250',
+        'title=Final Clutch',
+        '',
+      ].join('\n')
+    );
+
+    const withUnselected = buildFfmpegChapterMetadata({ project, includeUnselected: true });
+    assert.ok(withUnselected.includes('START=60000\nEND=70000\ntitle=Hidden Clip'));
+
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'vod-chapters-test-'));
+    const { server, wss, store } = createServer({ port: 0, dataDir: tmpDir });
+    try {
+      await store.createProject(project);
+      await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+      const missingRes = await fetch(`${baseUrl}/api/projects/nonexistent/chapters`);
+      assert.equal(missingRes.status, 404);
+
+      const res = await fetch(`${baseUrl}/api/projects/${project.id}/chapters`);
+      assert.equal(res.status, 200);
+      assert.match(res.headers.get('content-type') || '', /text\/plain/);
+      assert.equal(await res.text(), selectedOnly);
+
+      const resAll = await fetch(`${baseUrl}/api/projects/${project.id}/chapters?includeUnselected=true`);
+      assert.equal(resAll.status, 200);
+      assert.equal(await resAll.text(), withUnselected);
+    } finally {
+      wss?.close();
+      await new Promise((resolve) => server.close(resolve));
       await fsp.rm(tmpDir, { recursive: true, force: true });
     }
   });

@@ -31,7 +31,7 @@ import { detectHighlights } from './engines/highlight-engine.js';
 import { buildWindowsFromMarkers } from './engines/window-builder.js';
 import { listOllamaModels } from './engines/llm-providers.js';
 import { sliceCaptionsForClip } from './engines/subtitle-builder.js';
-import { exportClip, exportBatch } from './engines/clip-exporter.js';
+import { exportClip, exportBatch, buildFfmpegChapterMetadata } from './engines/clip-exporter.js';
 
 const VIDEO_MIME_TYPES = {
   '.mp4': 'video/mp4',
@@ -950,6 +950,19 @@ export function createServer(options = {}) {
     await streamVideoFile(req, res, found.filePath, {
       downloadName: inline ? null : (found.fileName || path.basename(found.filePath)),
     });
+  }));
+
+  app.get('/api/projects/:id/chapters', asyncHandler(async (req, res) => {
+    const project = await store.getProject(req.params.id);
+    if (!project) {
+      return res.status(404).json({ error: `Projeto não encontrado: ${req.params.id}` });
+    }
+    const includeUnselected = req.query.includeUnselected === '1' || req.query.includeUnselected === 'true';
+    const metadata = buildFfmpegChapterMetadata({ project, includeUnselected });
+    const fileName = sanitizeFilename(`${project.id}-chapters.ffmetadata`, 'chapters.ffmetadata');
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+    res.send(metadata);
   }));
 
   // Global error handler

@@ -613,3 +613,65 @@ export async function exportTwitchClipperManifest({
   await fs.writeFile(resolvedPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
   return { filePath: resolvedPath, manifest };
 }
+
+function escapeFfmpegMetadataValue(value) {
+  return String(value ?? '')
+    .replace(/\\/g, '\\\\')
+    .replace(/=/g, '\\=')
+    .replace(/;/g, '\\;')
+    .replace(/#/g, '\\#')
+    .replace(/\r?\n/g, '\\\n');
+}
+
+/**
+ * Builds FFmpeg ;FFMETADATA1 chapter markers from project clips for YouTube/MKV export.
+ */
+export function buildFfmpegChapterMetadata(options = {}) {
+  const {
+    project = null,
+    clips,
+    includeUnselected = false,
+  } = Array.isArray(options) ? { clips: options } : (options || {});
+
+  const sourceClips = Array.isArray(clips)
+    ? clips
+    : Array.isArray(project?.clips)
+      ? project.clips
+      : [];
+
+  const chapters = sourceClips
+    .filter((clip) => clip && typeof clip === 'object' && (includeUnselected || clip.selected !== false))
+    .map((clip, index) => {
+      const startSec = Math.max(0, Number(clip.start) || 0);
+      const rawEnd = Number(clip.end);
+      const rawDuration = Number(clip.duration);
+      const endSec = Number.isFinite(rawEnd) && rawEnd > startSec
+        ? rawEnd
+        : (Number.isFinite(rawDuration) && rawDuration > 0 ? startSec + rawDuration : startSec);
+      return {
+        startMs: Math.round(startSec * 1000),
+        endMs: Math.max(Math.round(startSec * 1000), Math.round(endSec * 1000)),
+        title: String(clip.title || clip.id || `Chapter ${index + 1}`),
+      };
+    })
+    .sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+
+  const lines = [';FFMETADATA1'];
+  const projectTitle = project?.title ?? project?.source?.title;
+  if (projectTitle) {
+    lines.push(`title=${escapeFfmpegMetadataValue(projectTitle)}`);
+  }
+
+  for (const ch of chapters) {
+    lines.push(
+      '',
+      '[CHAPTER]',
+      'TIMEBASE=1/1000',
+      `START=${ch.startMs}`,
+      `END=${ch.endMs}`,
+      `title=${escapeFfmpegMetadataValue(ch.title)}`
+    );
+  }
+
+  return `${lines.join('\n')}\n`;
+}
