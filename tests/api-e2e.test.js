@@ -252,4 +252,42 @@ describe('API E2E (Express + FFmpeg + Static Assets)', () => {
     const persisted = await getRes.json();
     assert.equal(persisted.clips.length, 3);
   });
+
+  it('GET /api/encoders and POST /export validate encoder with safe libx264 fallback', async () => {
+    const encRes = await fetch(`${baseUrl}/api/encoders`);
+    assert.equal(encRes.status, 200);
+    const caps = await encRes.json();
+    assert.equal(caps.configuredEncoder, 'libx264');
+    assert.ok(caps.availableEncoders?.includes('libx264'));
+    assert.ok(caps.supportedEncoders?.includes('h264_nvenc'));
+    assert.ok(Array.isArray(caps.encoders) && caps.encoders.length >= 3);
+
+    const demoRes = await fetch(`${baseUrl}/api/projects/demo`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Encoder Fallback E2E', durationSec: 20 }),
+    });
+    assert.equal(demoRes.status, 201);
+    const proj = await demoRes.json();
+
+    const clipRes = await fetch(`${baseUrl}/api/projects/${proj.id}/clips`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Fallback Clip', start: 2, end: 5, exportPreset: 'blur-bg', burnCaptions: false }),
+    });
+    assert.equal(clipRes.status, 201);
+    const clip = await clipRes.json();
+
+    const invalidRes = await fetch(`${baseUrl}/api/projects/${proj.id}/clips/${clip.id}/export`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ videoEncoder: 'invalid_encoder; rm -rf /' }),
+    });
+    assert.equal(invalidRes.status, 200);
+    assert.equal((await invalidRes.json()).videoEncoder, 'libx264');
+
+    const aliasRes = await fetch(`${baseUrl}/api/projects/${proj.id}/clips/${clip.id}/export`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ encoder: 'h264_nvenc' }),
+    });
+    assert.equal(aliasRes.status, 200);
+    assert.ok(['libx264', 'h264_nvenc'].includes((await aliasRes.json()).videoEncoder));
+  });
 });

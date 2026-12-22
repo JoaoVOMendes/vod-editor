@@ -143,6 +143,25 @@ export function getEncoderCapabilities({
   };
 }
 
+/**
+ * Probes FFmpeg for compiled H.264 encoders, returning stdout or null on failure.
+ */
+export function probeAvailableEncoders(timeoutMs = 3000) {
+  return new Promise((resolve) => {
+    let stdout = '';
+    let settled = false;
+    const finish = (val) => { if (!settled) { settled = true; clearTimeout(timer); resolve(val); } };
+    let child;
+    try {
+      child = spawn('ffmpeg', ['-hide_banner', '-encoders'], { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    } catch { resolve(null); return; }
+    const timer = setTimeout(() => { try { child.kill(); } catch {} finish(null); }, timeoutMs);
+    child.stdout?.on('data', (chunk) => { stdout += chunk.toString('utf8'); });
+    child.on('error', () => finish(null));
+    child.on('close', (code) => finish(code === 0 ? stdout : null));
+  });
+}
+
 const CAM_REGION_BOXES = {
   'top-left': { x: 0.02, y: 0.02, w: 0.25, h: 0.26 },
   'top-right': { x: 0.73, y: 0.02, w: 0.25, h: 0.26 },

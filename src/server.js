@@ -15,6 +15,7 @@ import {
   getPublicSettings,
   detectPythonWithWhisper,
   checkSystemCapabilities,
+  resolveVideoEncoder,
 } from './config.js';
 import { ProjectStore } from './store/project-store.js';
 import {
@@ -31,7 +32,13 @@ import { detectHighlights } from './engines/highlight-engine.js';
 import { buildWindowsFromMarkers } from './engines/window-builder.js';
 import { listOllamaModels } from './engines/llm-providers.js';
 import { sliceCaptionsForClip } from './engines/subtitle-builder.js';
-import { exportClip, exportBatch, buildFfmpegChapterMetadata } from './engines/clip-exporter.js';
+import {
+  exportClip,
+  exportBatch,
+  buildFfmpegChapterMetadata,
+  getEncoderCapabilities,
+  probeAvailableEncoders,
+} from './engines/clip-exporter.js';
 
 const VIDEO_MIME_TYPES = {
   '.mp4': 'video/mp4',
@@ -230,6 +237,11 @@ export function createServer(options = {}) {
     const capabilities = await checkSystemCapabilities();
     const settings = getPublicSettings();
     res.json({ ok: true, capabilities, settings, storage });
+  }));
+
+  app.get('/api/encoders', asyncHandler(async (req, res) => {
+    const availableEncoders = await probeAvailableEncoders();
+    res.json(getEncoderCapabilities({ availableEncoders }));
   }));
 
   app.get('/api/settings', (req, res) => {
@@ -840,23 +852,37 @@ export function createServer(options = {}) {
     }
 
     const outDir = getProjectMediaDir(vodsDir, 'clipes', project);
+    const requestedRaw = req.body?.videoEncoder ?? req.body?.encoder ?? clip.videoEncoder;
+    const requestedEncoder = resolveVideoEncoder(requestedRaw);
     const overrideClip = req.body && Object.keys(req.body).length > 0
-      ? { ...clip, ...req.body, id: clip.id }
-      : clip;
+      ? { ...clip, ...req.body, id: clip.id, videoEncoder: requestedEncoder }
+      : { ...clip, videoEncoder: requestedEncoder };
 
-    const exportRecord = await exportClip({
+    const onProgress = (percent) => {
+      broadcast({
+        type: 'export:progress',
+        projectId: project.id,
+        clipId: clip.id,
+        percent,
+      });
+    };
+
+    const runExport = (videoEncoder) => exportClip({
       videoPath: project.source.filePath,
-      clip: overrideClip,
+      clip: { ...overrideClip, videoEncoder },
       outDir,
-      onProgress: (percent) => {
-        broadcast({
-          type: 'export:progress',
-          projectId: project.id,
-          clipId: clip.id,
-          percent,
-        });
-      },
+      onProgress,
     });
+
+    let exportRecord;
+    try {
+      exportRecord = await runExport(requestedEncoder);
+    } catch (err) {
+      if (requestedEncoder === 'libx264') {
+        throw err;
+      }
+      exportRecord = await runExport('libx264');
+    }
 
     await store.addExport(project.id, clip.id, exportRecord);
     const updatedProject = await store.getProject(project.id);
