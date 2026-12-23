@@ -179,4 +179,115 @@ describe('API E2E (Express + FFmpeg + Static Assets)', () => {
     const cssText = await cssRes.text();
     assert.ok(cssText.length > 100);
   });
+
+  it('POST /api/projects/:id/markers imports OBS and Twitch JSON markers as candidate clips', async () => {
+    const missingRes = await fetch(`${baseUrl}/api/projects/non_existent_id/markers`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ markers: [{ time: 10, label: 'Test' }] }),
+    });
+    assert.equal(missingRes.status, 404);
+
+    const demoRes = await fetch(`${baseUrl}/api/projects/demo`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'VOD Markers E2E', durationSec: 150 }),
+    });
+    assert.equal(demoRes.status, 201);
+    const proj = await demoRes.json();
+
+    const invalidRes = await fetch(`${baseUrl}/api/projects/${proj.id}/markers`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ markers: [{ label: 'Missing timestamp' }] }),
+    });
+    assert.equal(invalidRes.status, 400);
+
+    const obsRes = await fetch(`${baseUrl}/api/projects/${proj.id}/markers`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        minDuration: 30,
+        maxDuration: 60,
+        markers: [
+          { timestamp: '00:00:35', label: 'Triple Kill OBS' },
+          { time: 95, title: 'Clutch 1v3', category: 'clutch' },
+        ],
+      }),
+    });
+    assert.equal(obsRes.status, 201);
+    const obsBody = await obsRes.json();
+    assert.equal(obsBody.importedCount, 2);
+    assert.equal(obsBody.clips[0].title, 'Triple Kill OBS');
+    assert.equal(obsBody.clips[1].title, 'Clutch 1v3');
+    assert.equal(obsBody.clips[1].category, 'clutch');
+    assert.ok(obsBody.clips[0].duration >= 30 && obsBody.clips[0].duration <= 60);
+    assert.ok(obsBody.clips[0].tags.includes('marker'));
+
+    const twitchRes = await fetch(`${baseUrl}/api/projects/${proj.id}/markers`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        data: [
+          {
+            user_id: '12345',
+            videos: [
+              {
+                video_id: 'v99',
+                markers: [{ position_seconds: 130, description: 'Twitch Boss Win' }],
+              },
+            ],
+          },
+        ],
+      }),
+    });
+    assert.equal(twitchRes.status, 201);
+    const twitchBody = await twitchRes.json();
+    assert.equal(twitchBody.importedCount, 1);
+    assert.equal(twitchBody.clips[0].title, 'Twitch Boss Win');
+    assert.ok(twitchBody.clips[0].tags.includes('twitch'));
+
+    const getRes = await fetch(`${baseUrl}/api/projects/${proj.id}`);
+    assert.equal(getRes.status, 200);
+    const persisted = await getRes.json();
+    assert.equal(persisted.clips.length, 3);
+  });
+
+  it('GET /api/encoders and POST /export validate encoder with safe libx264 fallback', async () => {
+    const encRes = await fetch(`${baseUrl}/api/encoders`);
+    assert.equal(encRes.status, 200);
+    const caps = await encRes.json();
+    assert.equal(caps.configuredEncoder, 'libx264');
+    assert.ok(caps.availableEncoders?.includes('libx264'));
+    assert.ok(caps.supportedEncoders?.includes('h264_nvenc'));
+    assert.ok(Array.isArray(caps.encoders) && caps.encoders.length >= 3);
+
+    const demoRes = await fetch(`${baseUrl}/api/projects/demo`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Encoder Fallback E2E', durationSec: 20 }),
+    });
+    assert.equal(demoRes.status, 201);
+    const proj = await demoRes.json();
+
+    const clipRes = await fetch(`${baseUrl}/api/projects/${proj.id}/clips`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Fallback Clip', start: 2, end: 5, exportPreset: 'blur-bg', burnCaptions: false }),
+    });
+    assert.equal(clipRes.status, 201);
+    const clip = await clipRes.json();
+
+    const invalidRes = await fetch(`${baseUrl}/api/projects/${proj.id}/clips/${clip.id}/export`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ videoEncoder: 'invalid_encoder; rm -rf /' }),
+    });
+    assert.equal(invalidRes.status, 200);
+    assert.equal((await invalidRes.json()).videoEncoder, 'libx264');
+
+    const aliasRes = await fetch(`${baseUrl}/api/projects/${proj.id}/clips/${clip.id}/export`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ encoder: 'h264_nvenc' }),
+    });
+    assert.equal(aliasRes.status, 200);
+    assert.ok(['libx264', 'h264_nvenc'].includes((await aliasRes.json()).videoEncoder));
+  });
 });

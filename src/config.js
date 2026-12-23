@@ -14,7 +14,14 @@ const VODS_DIR = process.env.VOD_DIR
   ? path.resolve(process.env.VOD_DIR)
   : (fs.existsSync('D:\\') ? 'D:\\VODS' : path.join(DATA_DIR, 'vods'));
 
-export const SUPPORTED_VIDEO_ENCODERS = ['libx264', 'h264_nvenc', 'h264_amf'];
+export const SUPPORTED_VIDEO_ENCODERS = [
+  'libx264',
+  'h264_nvenc',
+  'h264_amf',
+  'av1_nvenc',
+  'av1_amf',
+  'libsvtav1',
+];
 
 export function resolveVideoEncoder(value = process.env.VOD_VIDEO_ENCODER) {
   const normalized = typeof value === 'string' ? value.trim().toLowerCase() : '';
@@ -29,6 +36,19 @@ export function resolveTrimSilence(argv = process.argv, env = process.env) {
   return raw === 'true' || raw === '1' || raw === 'yes';
 }
 
+export const DEFAULT_OLLAMA_TIMEOUT_MS = 90000;
+
+export function resolveOllamaTimeoutMs(value = process.env.VOD_OLLAMA_TIMEOUT_MS) {
+  if (value === undefined || value === null || String(value).trim() === '') {
+    return DEFAULT_OLLAMA_TIMEOUT_MS;
+  }
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return DEFAULT_OLLAMA_TIMEOUT_MS;
+  }
+  return Math.min(Math.max(1, Math.round(parsed)), 600000);
+}
+
 export const config = {
   PORT: Number(process.env.PORT) || 3470,
   ROOT_DIR,
@@ -41,6 +61,7 @@ export const config = {
   VODS_CLIPS_DIR: path.join(VODS_DIR, 'clipes'),
   VIDEO_ENCODER: resolveVideoEncoder(process.env.VOD_VIDEO_ENCODER),
   DEFAULT_TRIM_SILENCE: resolveTrimSilence(),
+  OLLAMA_TIMEOUT_MS: resolveOllamaTimeoutMs(process.env.VOD_OLLAMA_TIMEOUT_MS),
   SILENCE_RMS_THRESHOLD: 0.015,
   MIN_SILENCE_SEC: 2,
   DEFAULT_MIN_CLIP_SEC: 60,

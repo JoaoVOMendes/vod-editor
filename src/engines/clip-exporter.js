@@ -2,19 +2,33 @@ import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { config, resolveVideoEncoder } from '../config.js';
-import { writeAssFile } from './subtitle-builder.js';
+import { config, resolveVideoEncoder, SUPPORTED_VIDEO_ENCODERS } from '../config.js';
+import { writeAssFile, writeSrtFile } from './subtitle-builder.js';
 import { probeVideo } from './vod-ingestor.js';
 
 const VIDEO_ENCODER_ARGS = {
   libx264: ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '21', '-pix_fmt', 'yuv420p'],
   h264_nvenc: ['-c:v', 'h264_nvenc', '-preset', 'p4', '-rc', 'vbr', '-cq', '21', '-pix_fmt', 'yuv420p'],
   h264_amf: ['-c:v', 'h264_amf', '-quality', 'balanced', '-rc', 'cqp', '-qp_i', '21', '-qp_p', '21', '-pix_fmt', 'yuv420p'],
+  av1_nvenc: ['-c:v', 'av1_nvenc', '-preset', 'p4', '-rc', 'vbr', '-cq', '28', '-pix_fmt', 'yuv420p'],
+  av1_amf: ['-c:v', 'av1_amf', '-quality', 'balanced', '-rc', 'cqp', '-qp_i', '28', '-qp_p', '28', '-pix_fmt', 'yuv420p'],
+  libsvtav1: ['-c:v', 'libsvtav1', '-preset', '6', '-crf', '30', '-pix_fmt', 'yuv420p'],
 };
+
+export const EBU_R128_LOUDNORM_FILTER = 'loudnorm=I=-14:TP=-1.5:LRA=11';
 
 export function buildVideoEncoderArgs(encoder) {
   const resolved = resolveVideoEncoder(encoder);
   return [...VIDEO_ENCODER_ARGS[resolved]];
+}
+
+function appendAudioFilter(args, filter) {
+  const afIndex = args.indexOf('-af');
+  if (afIndex !== -1 && args[afIndex + 1]) {
+    args[afIndex + 1] = `${args[afIndex + 1]},${filter}`;
+    return;
+  }
+  args.push('-af', filter);
 }
 
 export function buildFfmpegExportArgs({
@@ -25,6 +39,7 @@ export function buildFfmpegExportArgs({
   hasAudio,
   fileName,
   videoEncoder,
+  normalizeAudio = false,
 }) {
   const resolvedEncoder = resolveVideoEncoder(
     videoEncoder ?? process.env.VOD_VIDEO_ENCODER ?? config.VIDEO_ENCODER
@@ -49,6 +64,9 @@ export function buildFfmpegExportArgs({
   args.push(...buildVideoEncoderArgs(resolvedEncoder));
 
   if (hasAudio) {
+    if (normalizeAudio) {
+      appendAudioFilter(args, EBU_R128_LOUDNORM_FILTER);
+    }
     args.push('-c:a', 'aac', '-b:a', '160k');
   } else {
     args.push('-an');
@@ -62,6 +80,93 @@ export function buildFfmpegExportArgs({
   );
 
   return { args, videoEncoder: resolvedEncoder };
+}
+
+const ENCODER_METADATA = {
+  libx264: { kind: 'cpu', vendor: 'cpu', label: 'x264 (CPU)' },
+  h264_nvenc: { kind: 'gpu', vendor: 'nvidia', label: 'NVIDIA NVENC' },
+  h264_amf: { kind: 'gpu', vendor: 'amd', label: 'AMD AMF' },
+  av1_nvenc: { kind: 'gpu', vendor: 'nvidia', label: 'NVIDIA AV1 NVENC' },
+  av1_amf: { kind: 'gpu', vendor: 'amd', label: 'AMD AV1 AMF' },
+  libsvtav1: { kind: 'cpu', vendor: 'cpu', label: 'SVT-AV1 (CPU)' },
+};
+
+function parseAvailableEncoders(availableEncoders) {
+  if (availableEncoders === undefined || availableEncoders === null) {
+    return null;
+  }
+  if (typeof availableEncoders === 'string') {
+    const lower = availableEncoders.toLowerCase();
+    return SUPPORTED_VIDEO_ENCODERS.filter((enc) => new RegExp(`\\b${enc}\\b`).test(lower));
+  }
+  const items = availableEncoders instanceof Set
+    ? Array.from(availableEncoders)
+    : Array.isArray(availableEncoders)
+      ? availableEncoders
+      : [];
+  const normalized = new Set(
+    items.map((item) => String(item ?? '').trim().toLowerCase()).filter(Boolean)
+  );
+  return SUPPORTED_VIDEO_ENCODERS.filter((enc) => normalized.has(enc));
+}
+
+/**
+ * Summarizes configured, available, and recommended CPU/GPU video encoders.
+ */
+export function getEncoderCapabilities({
+  availableEncoders,
+  configuredEncoder,
+  env = process.env,
+} = {}) {
+  const resolvedConfigured = resolveVideoEncoder(
+    configuredEncoder ?? env?.VOD_VIDEO_ENCODER ?? config.VIDEO_ENCODER
+  );
+  const parsed = parseAvailableEncoders(availableEncoders);
+  const available = parsed === null ? ['libx264'] : parsed;
+  const gpuEncoders = available.filter((enc) => ENCODER_METADATA[enc]?.kind === 'gpu');
+  const configuredIsGpu = ENCODER_METADATA[resolvedConfigured]?.kind === 'gpu';
+
+  const recommendedEncoder =
+    configuredIsGpu && available.includes(resolvedConfigured)
+      ? resolvedConfigured
+      : gpuEncoders[0]
+        || (available.includes(resolvedConfigured) ? resolvedConfigured : null)
+        || (available.includes('libx264') ? 'libx264' : available[0] || 'libx264');
+
+  return {
+    configuredEncoder: resolvedConfigured,
+    configuredAvailable: available.includes(resolvedConfigured),
+    recommendedEncoder,
+    gpuAvailable: gpuEncoders.length > 0,
+    gpuEncoders,
+    availableEncoders: available,
+    supportedEncoders: [...SUPPORTED_VIDEO_ENCODERS],
+    encoders: SUPPORTED_VIDEO_ENCODERS.map((name) => ({
+      name,
+      ...ENCODER_METADATA[name],
+      available: available.includes(name),
+      ffmpegArgs: buildVideoEncoderArgs(name),
+    })),
+  };
+}
+
+/**
+ * Probes FFmpeg for compiled H.264 encoders, returning stdout or null on failure.
+ */
+export function probeAvailableEncoders(timeoutMs = 3000) {
+  return new Promise((resolve) => {
+    let stdout = '';
+    let settled = false;
+    const finish = (val) => { if (!settled) { settled = true; clearTimeout(timer); resolve(val); } };
+    let child;
+    try {
+      child = spawn('ffmpeg', ['-hide_banner', '-encoders'], { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    } catch { resolve(null); return; }
+    const timer = setTimeout(() => { try { child.kill(); } catch {} finish(null); }, timeoutMs);
+    child.stdout?.on('data', (chunk) => { stdout += chunk.toString('utf8'); });
+    child.on('error', () => finish(null));
+    child.on('close', (code) => finish(code === 0 ? stdout : null));
+  });
 }
 
 const CAM_REGION_BOXES = {
@@ -251,9 +356,16 @@ function runFfmpeg({ args, cwd, clipDuration, onProgress }) {
 }
 
 /**
- * Exports a single clip to MP4 using FFmpeg with framing preset and optional ASS captions.
+ * Exports a single clip to MP4 using FFmpeg with framing preset, optional ASS burn-in, and optional SRT sidecar.
  */
-export async function exportClip({ videoPath, clip, outDir, onProgress }) {
+export async function exportClip({
+  videoPath,
+  clip,
+  outDir,
+  exportSrt: exportSrtOption,
+  normalizeAudio: normalizeAudioOption,
+  onProgress,
+}) {
   if (!videoPath) throw new Error('videoPath é obrigatório para exportClip.');
   if (!clip || typeof clip !== 'object') throw new Error('clip é obrigatório para exportClip.');
   if (!outDir) throw new Error('outDir é obrigatório para exportClip.');
@@ -270,7 +382,10 @@ export async function exportClip({ videoPath, clip, outDir, onProgress }) {
   const probe = await probeVideo(videoPath);
   const preset = clip.exportPreset || 'split-cam';
   const captionStyle = clip.captionStyle || 'reels-pop';
-  const burnCaptions = Boolean(clip.burnCaptions && Array.isArray(clip.captions) && clip.captions.length > 0);
+  const hasCaptions = Array.isArray(clip.captions) && clip.captions.length > 0;
+  const burnCaptions = Boolean(clip.burnCaptions && hasCaptions);
+  const exportSrt = Boolean((clip.exportSrt ?? exportSrtOption) && hasCaptions);
+  const normalizeAudio = Boolean((clip.normalizeAudio ?? normalizeAudioOption) && probe.hasAudio);
   const targetDims = computeTargetDimensions(preset, probe.width, probe.height);
 
   const ts = Date.now();
@@ -281,6 +396,8 @@ export async function exportClip({ videoPath, clip, outDir, onProgress }) {
     ? `${safeTitle}_${preset}_${ts}.mp4`
     : `${safeId}_${preset}_${ts}.mp4`;
   const outPath = path.join(outDir, fileName);
+  const srtFileName = exportSrt ? fileName.replace(/\.mp4$/i, '.srt') : null;
+  const srtPath = srtFileName ? path.join(outDir, srtFileName) : null;
 
   // CRITICAL WINDOWS GOTCHA: write .ass inside outDir and pass bare filename to ass= filter with cwd: outDir.
   const assFileName = burnCaptions ? `sub_${safeId}_${ts}.ass` : null;
@@ -292,6 +409,7 @@ export async function exportClip({ videoPath, clip, outDir, onProgress }) {
         style: captionStyle,
         width: targetDims.width,
         height: targetDims.height,
+        safeZone: clip.safeZone,
       });
     }
 
@@ -313,10 +431,15 @@ export async function exportClip({ videoPath, clip, outDir, onProgress }) {
       hasAudio: probe.hasAudio,
       fileName,
       videoEncoder: clip.videoEncoder,
+      normalizeAudio,
     });
 
     onProgress?.(0);
     await runFfmpeg({ args, cwd: outDir, clipDuration, onProgress });
+
+    if (exportSrt && srtPath) {
+      await writeSrtFile(clip.captions, srtPath);
+    }
 
     const stat = await fs.stat(outPath);
     let outProbe = targetDims;
@@ -341,6 +464,10 @@ export async function exportClip({ videoPath, clip, outDir, onProgress }) {
       videoEncoder,
       captionStyle,
       burnCaptions,
+      exportSrt,
+      normalizeAudio,
+      srtPath: srtPath ?? null,
+      srtFileName: srtFileName ?? null,
       duration: outDuration,
       width: outProbe.width,
       height: outProbe.height,
@@ -386,4 +513,191 @@ export async function exportBatch({ videoPath, clips, outDir, onProgress }) {
   }
 
   return results;
+}
+
+/**
+ * Builds a twitch-clipper compatible JSON manifest from project clips and export records.
+ */
+export function buildTwitchClipperManifest({
+  project = null,
+  clips,
+  exports: exportRecords,
+  includeUnselected = false,
+  generatedAt = new Date().toISOString(),
+} = {}) {
+  const sourceClips = Array.isArray(clips)
+    ? clips
+    : Array.isArray(project?.clips)
+      ? project.clips
+      : [];
+  const selectedClips = sourceClips.filter(
+    (clip) => clip && typeof clip === 'object' && (includeUnselected || clip.selected !== false)
+  );
+
+  const exportsList = Array.isArray(exportRecords)
+    ? exportRecords
+    : Array.isArray(project?.exports)
+      ? project.exports
+      : [];
+  const exportsByClipId = new Map();
+  for (const exp of exportsList) {
+    if (!exp || typeof exp !== 'object') continue;
+    const key = exp.clipId || exp.id;
+    if (!key) continue;
+    const list = exportsByClipId.get(key) || [];
+    list.push(exp);
+    exportsByClipId.set(key, list);
+  }
+
+  const mappedClips = selectedClips.map((clip, index) => {
+    const id = String(clip.id || `clip_${index + 1}`);
+    const matchedExports = exportsByClipId.get(id) || [];
+    const primaryExport = matchedExports[0] || null;
+    const preset = primaryExport?.preset || clip.exportPreset || 'split-cam';
+    const start = Math.max(0, Number(clip.start) || 0);
+    const end = Math.max(start, Number(clip.end) || start);
+    const parsedDuration = Number(clip.duration);
+    const duration = primaryExport?.duration
+      ?? (Number.isFinite(parsedDuration) && parsedDuration > 0
+        ? Number(parsedDuration.toFixed(3))
+        : Number((end - start).toFixed(3)));
+    const dims = computeTargetDimensions(preset, 0, 0);
+    const width = primaryExport?.width || Number(clip.width) || dims.width;
+    const height = primaryExport?.height || Number(clip.height) || dims.height;
+    const fallbackName = `${sanitizeSlug(clip.title || id, id)}_${preset}.mp4`;
+    const filename = primaryExport?.fileName
+      || (primaryExport?.filePath ? path.basename(primaryExport.filePath) : null)
+      || clip.fileName
+      || fallbackName;
+
+    const verticalExports = matchedExports.map((exp) => {
+      const expFilename = exp.fileName
+        || (exp.filePath ? path.basename(exp.filePath) : filename);
+      return {
+        id: exp.id || id,
+        preset: exp.preset || preset,
+        filename: expFilename,
+        url: `/api/media/${expFilename}`,
+        videoEncoder: exp.videoEncoder || 'libx264',
+        captionStyle: exp.captionStyle || clip.captionStyle || 'reels-pop',
+        burnCaptions: Boolean(exp.burnCaptions ?? clip.burnCaptions),
+      };
+    });
+
+    return {
+      id,
+      title: String(clip.title || id),
+      filename,
+      url: `/api/media/${filename}`,
+      createdAt: primaryExport?.createdAt || clip.createdAt || generatedAt,
+      source: 'vod-editor',
+      triggerType: String(clip.category || clip.triggerType || 'vod-highlight'),
+      score: Math.round(Number(clip.score) || 0),
+      start,
+      end,
+      duration,
+      width,
+      height,
+      sizeBytes: Number(primaryExport?.fileSize ?? clip.sizeBytes ?? 0) || 0,
+      verticalExports,
+    };
+  });
+
+  return {
+    schema: 'twitch-clipper.manifest.v1',
+    schemaVersion: 1,
+    sourceApp: 'vod-editor',
+    generatedAt,
+    projectId: project?.id ?? null,
+    projectTitle: project?.title ?? project?.source?.title ?? null,
+    sourceVideo: project?.source?.filePath ?? null,
+    clipCount: mappedClips.length,
+    clips: mappedClips,
+  };
+}
+
+/**
+ * Writes a twitch-clipper compatible JSON manifest file to disk.
+ */
+export async function exportTwitchClipperManifest({
+  outPath,
+  outDir,
+  fileName = 'twitch-clipper-manifest.json',
+  ...manifestOptions
+} = {}) {
+  const resolvedPath = outPath
+    ? path.resolve(outPath)
+    : outDir
+      ? path.resolve(outDir, fileName)
+      : null;
+  if (!resolvedPath) {
+    throw new Error('outPath ou outDir é obrigatório para exportTwitchClipperManifest.');
+  }
+
+  const manifest = buildTwitchClipperManifest(manifestOptions);
+  await fs.mkdir(path.dirname(resolvedPath), { recursive: true });
+  await fs.writeFile(resolvedPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+  return { filePath: resolvedPath, manifest };
+}
+
+function escapeFfmpegMetadataValue(value) {
+  return String(value ?? '')
+    .replace(/\\/g, '\\\\')
+    .replace(/=/g, '\\=')
+    .replace(/;/g, '\\;')
+    .replace(/#/g, '\\#')
+    .replace(/\r?\n/g, '\\\n');
+}
+
+/**
+ * Builds FFmpeg ;FFMETADATA1 chapter markers from project clips for YouTube/MKV export.
+ */
+export function buildFfmpegChapterMetadata(options = {}) {
+  const {
+    project = null,
+    clips,
+    includeUnselected = false,
+  } = Array.isArray(options) ? { clips: options } : (options || {});
+
+  const sourceClips = Array.isArray(clips)
+    ? clips
+    : Array.isArray(project?.clips)
+      ? project.clips
+      : [];
+
+  const chapters = sourceClips
+    .filter((clip) => clip && typeof clip === 'object' && (includeUnselected || clip.selected !== false))
+    .map((clip, index) => {
+      const startSec = Math.max(0, Number(clip.start) || 0);
+      const rawEnd = Number(clip.end);
+      const rawDuration = Number(clip.duration);
+      const endSec = Number.isFinite(rawEnd) && rawEnd > startSec
+        ? rawEnd
+        : (Number.isFinite(rawDuration) && rawDuration > 0 ? startSec + rawDuration : startSec);
+      return {
+        startMs: Math.round(startSec * 1000),
+        endMs: Math.max(Math.round(startSec * 1000), Math.round(endSec * 1000)),
+        title: String(clip.title || clip.id || `Chapter ${index + 1}`),
+      };
+    })
+    .sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+
+  const lines = [';FFMETADATA1'];
+  const projectTitle = project?.title ?? project?.source?.title;
+  if (projectTitle) {
+    lines.push(`title=${escapeFfmpegMetadataValue(projectTitle)}`);
+  }
+
+  for (const ch of chapters) {
+    lines.push(
+      '',
+      '[CHAPTER]',
+      'TIMEBASE=1/1000',
+      `START=${ch.startMs}`,
+      `END=${ch.endMs}`,
+      `title=${escapeFfmpegMetadataValue(ch.title)}`
+    );
+  }
+
+  return `${lines.join('\n')}\n`;
 }

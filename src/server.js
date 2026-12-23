@@ -15,6 +15,7 @@ import {
   getPublicSettings,
   detectPythonWithWhisper,
   checkSystemCapabilities,
+  resolveVideoEncoder,
 } from './config.js';
 import { ProjectStore } from './store/project-store.js';
 import {
@@ -28,9 +29,16 @@ import {
 import { parseSubtitleFile, transcribeAudio } from './engines/transcriber.js';
 import { analyzeVideoSignals } from './engines/signal-analyzer.js';
 import { detectHighlights } from './engines/highlight-engine.js';
+import { buildWindowsFromMarkers } from './engines/window-builder.js';
 import { listOllamaModels } from './engines/llm-providers.js';
 import { sliceCaptionsForClip } from './engines/subtitle-builder.js';
-import { exportClip, exportBatch } from './engines/clip-exporter.js';
+import {
+  exportClip,
+  exportBatch,
+  buildFfmpegChapterMetadata,
+  getEncoderCapabilities,
+  probeAvailableEncoders,
+} from './engines/clip-exporter.js';
 
 const VIDEO_MIME_TYPES = {
   '.mp4': 'video/mp4',
@@ -229,6 +237,11 @@ export function createServer(options = {}) {
     const capabilities = await checkSystemCapabilities();
     const settings = getPublicSettings();
     res.json({ ok: true, capabilities, settings, storage });
+  }));
+
+  app.get('/api/encoders', asyncHandler(async (req, res) => {
+    const availableEncoders = await probeAvailableEncoders();
+    res.json(getEncoderCapabilities({ availableEncoders }));
   }));
 
   app.get('/api/settings', (req, res) => {
@@ -679,6 +692,73 @@ export function createServer(options = {}) {
 
   // --- Clip Management ---
 
+  app.post('/api/projects/:id/markers', asyncHandler(async (req, res) => {
+    const project = await store.getProject(req.params.id);
+    if (!project) {
+      return res.status(404).json({ error: `Projeto não encontrado: ${req.params.id}` });
+    }
+
+    const body = req.body;
+    if (!body || (typeof body !== 'object' && !Array.isArray(body))) {
+      return res.status(400).json({ error: 'Payload JSON de marcadores inválido.' });
+    }
+
+    const duration = Number(project.source?.duration ?? (!Array.isArray(body) ? body.duration : 0) ?? 0);
+    if (!Number.isFinite(duration) || duration <= 0) {
+      return res.status(400).json({ error: 'Projeto não possui duração de vídeo válida.' });
+    }
+
+    const settings = loadSettings();
+    const opts = Array.isArray(body) ? {} : body;
+    const minDuration = Number(opts.minDuration ?? 30);
+    const maxDuration = Number(opts.maxDuration ?? settings.maxClipSec ?? config.DEFAULT_MAX_CLIP_SEC);
+    const maxClips = Number(opts.maxClips ?? 20);
+
+    const windows = buildWindowsFromMarkers({
+      markers: body,
+      duration,
+      signals: project.signals ?? null,
+      transcript: project.transcript || [],
+      minDuration,
+      maxDuration,
+      maxClips,
+    });
+
+    if (windows.length === 0) {
+      return res.status(400).json({ error: 'Nenhum marcador OBS/Twitch válido encontrado no JSON.' });
+    }
+
+    const createdClips = [];
+    for (const win of windows) {
+      const captions = sliceCaptionsForClip(project.transcript || [], win.start, win.end);
+      const created = await store.addClip(project.id, {
+        title: (win.markerLabel || `Marcador @ ${Math.round(win.markerTime)}s`).slice(0, 80),
+        category: win.markerCategory || 'hype',
+        start: win.start,
+        end: win.end,
+        duration: win.duration,
+        score: Math.round(Math.min(100, 65 + (win.signalScore || 0) * 35)),
+        reason: `Marcador importado (${win.markerFormat}) @ ${win.markerTime}s`,
+        tags: ['marker', win.markerFormat].filter(Boolean),
+        selected: true,
+        captions,
+        exportPreset: opts.exportPreset || settings.defaultExportPreset || 'split-cam',
+        camRegion: opts.camRegion || settings.defaultCamRegion || 'top-right',
+        captionStyle: opts.captionStyle || settings.defaultCaptionStyle || 'reels-pop',
+        burnCaptions: opts.burnCaptions ?? settings.defaultBurnCaptions ?? true,
+      });
+      createdClips.push(created);
+    }
+
+    const updatedProject = await store.getProject(project.id);
+    broadcast({ type: 'project:updated', projectId: project.id, project: updatedProject });
+    res.status(201).json({
+      importedCount: createdClips.length,
+      clips: createdClips,
+      project: updatedProject,
+    });
+  }));
+
   app.post('/api/projects/:id/clips', asyncHandler(async (req, res) => {
     const project = await store.getProject(req.params.id);
     if (!project) {
@@ -772,23 +852,37 @@ export function createServer(options = {}) {
     }
 
     const outDir = getProjectMediaDir(vodsDir, 'clipes', project);
+    const requestedRaw = req.body?.videoEncoder ?? req.body?.encoder ?? clip.videoEncoder;
+    const requestedEncoder = resolveVideoEncoder(requestedRaw);
     const overrideClip = req.body && Object.keys(req.body).length > 0
-      ? { ...clip, ...req.body, id: clip.id }
-      : clip;
+      ? { ...clip, ...req.body, id: clip.id, videoEncoder: requestedEncoder }
+      : { ...clip, videoEncoder: requestedEncoder };
 
-    const exportRecord = await exportClip({
+    const onProgress = (percent) => {
+      broadcast({
+        type: 'export:progress',
+        projectId: project.id,
+        clipId: clip.id,
+        percent,
+      });
+    };
+
+    const runExport = (videoEncoder) => exportClip({
       videoPath: project.source.filePath,
-      clip: overrideClip,
+      clip: { ...overrideClip, videoEncoder },
       outDir,
-      onProgress: (percent) => {
-        broadcast({
-          type: 'export:progress',
-          projectId: project.id,
-          clipId: clip.id,
-          percent,
-        });
-      },
+      onProgress,
     });
+
+    let exportRecord;
+    try {
+      exportRecord = await runExport(requestedEncoder);
+    } catch (err) {
+      if (requestedEncoder === 'libx264') {
+        throw err;
+      }
+      exportRecord = await runExport('libx264');
+    }
 
     await store.addExport(project.id, clip.id, exportRecord);
     const updatedProject = await store.getProject(project.id);
@@ -882,6 +976,19 @@ export function createServer(options = {}) {
     await streamVideoFile(req, res, found.filePath, {
       downloadName: inline ? null : (found.fileName || path.basename(found.filePath)),
     });
+  }));
+
+  app.get('/api/projects/:id/chapters', asyncHandler(async (req, res) => {
+    const project = await store.getProject(req.params.id);
+    if (!project) {
+      return res.status(404).json({ error: `Projeto não encontrado: ${req.params.id}` });
+    }
+    const includeUnselected = req.query.includeUnselected === '1' || req.query.includeUnselected === 'true';
+    const metadata = buildFfmpegChapterMetadata({ project, includeUnselected });
+    const fileName = sanitizeFilename(`${project.id}-chapters.ffmetadata`, 'chapters.ffmetadata');
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+    res.send(metadata);
   }));
 
   // Global error handler
