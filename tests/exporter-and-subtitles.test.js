@@ -261,12 +261,17 @@ describe('FFmpeg clip-exporter (split-cam + ASS burn-in & blur-bg)', () => {
 
 describe('Video encoder selection & FFmpeg args generation', () => {
   it('resolves supported encoders and safely falls back to libx264 on invalid values', () => {
-    assert.deepEqual(SUPPORTED_VIDEO_ENCODERS, ['libx264', 'h264_nvenc', 'h264_amf']);
+    assert.deepEqual(SUPPORTED_VIDEO_ENCODERS, [
+      'libx264', 'h264_nvenc', 'h264_amf', 'av1_nvenc', 'av1_amf', 'libsvtav1',
+    ]);
     assert.equal(config.VIDEO_ENCODER, resolveVideoEncoder(process.env.VOD_VIDEO_ENCODER));
 
     assert.equal(resolveVideoEncoder('libx264'), 'libx264');
     assert.equal(resolveVideoEncoder(' h264_nvenc '), 'h264_nvenc');
     assert.equal(resolveVideoEncoder('H264_AMF'), 'h264_amf');
+    assert.equal(resolveVideoEncoder('av1_nvenc'), 'av1_nvenc');
+    assert.equal(resolveVideoEncoder(' AV1_AMF '), 'av1_amf');
+    assert.equal(resolveVideoEncoder('LibSvtAv1'), 'libsvtav1');
 
     assert.equal(resolveVideoEncoder(undefined), 'libx264');
     assert.equal(resolveVideoEncoder(''), 'libx264');
@@ -283,6 +288,15 @@ describe('Video encoder selection & FFmpeg args generation', () => {
     ]);
     assert.deepEqual(buildVideoEncoderArgs('h264_amf'), [
       '-c:v', 'h264_amf', '-quality', 'balanced', '-rc', 'cqp', '-qp_i', '21', '-qp_p', '21', '-pix_fmt', 'yuv420p',
+    ]);
+    assert.deepEqual(buildVideoEncoderArgs('av1_nvenc'), [
+      '-c:v', 'av1_nvenc', '-preset', 'p4', '-rc', 'vbr', '-cq', '28', '-pix_fmt', 'yuv420p',
+    ]);
+    assert.deepEqual(buildVideoEncoderArgs('av1_amf'), [
+      '-c:v', 'av1_amf', '-quality', 'balanced', '-rc', 'cqp', '-qp_i', '28', '-qp_p', '28', '-pix_fmt', 'yuv420p',
+    ]);
+    assert.deepEqual(buildVideoEncoderArgs('libsvtav1'), [
+      '-c:v', 'libsvtav1', '-preset', '6', '-crf', '30', '-pix_fmt', 'yuv420p',
     ]);
     assert.deepEqual(buildVideoEncoderArgs('invalid_codec'), buildVideoEncoderArgs('libx264'));
   });
@@ -350,6 +364,24 @@ describe('Video encoder selection & FFmpeg args generation', () => {
     assert.equal(withAmf.configuredAvailable, true);
     assert.equal(withAmf.recommendedEncoder, 'h264_amf');
     assert.equal(withAmf.encoders.find((e) => e.name === 'h264_amf')?.vendor, 'amd');
+
+    const withSvtAv1Only = getEncoderCapabilities({
+      availableEncoders: ['libx264', 'libsvtav1'],
+      configuredEncoder: 'libx264',
+    });
+    assert.equal(withSvtAv1Only.gpuAvailable, false);
+    assert.deepEqual(withSvtAv1Only.gpuEncoders, []);
+    assert.equal(withSvtAv1Only.recommendedEncoder, 'libx264');
+    assert.equal(withSvtAv1Only.encoders.find((e) => e.name === 'libsvtav1')?.kind, 'cpu');
+
+    const withAv1Gpu = getEncoderCapabilities({
+      availableEncoders: ['libx264', 'av1_nvenc', 'av1_amf', 'libsvtav1'],
+      configuredEncoder: 'av1_amf',
+    });
+    assert.equal(withAv1Gpu.gpuAvailable, true);
+    assert.deepEqual(withAv1Gpu.gpuEncoders, ['av1_nvenc', 'av1_amf']);
+    assert.equal(withAv1Gpu.recommendedEncoder, 'av1_amf');
+    assert.equal(withAv1Gpu.encoders.find((e) => e.name === 'av1_nvenc')?.vendor, 'nvidia');
   });
 
   it('includes EBU R128 loudnorm -af filter only when normalizeAudio: true and hasAudio: true', () => {

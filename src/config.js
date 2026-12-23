@@ -14,7 +14,14 @@ const VODS_DIR = process.env.VOD_DIR
   ? path.resolve(process.env.VOD_DIR)
   : (fs.existsSync('D:\\') ? 'D:\\VODS' : path.join(DATA_DIR, 'vods'));
 
-export const SUPPORTED_VIDEO_ENCODERS = ['libx264', 'h264_nvenc', 'h264_amf'];
+export const SUPPORTED_VIDEO_ENCODERS = [
+  'libx264',
+  'h264_nvenc',
+  'h264_amf',
+  'av1_nvenc',
+  'av1_amf',
+  'libsvtav1',
+];
 
 export function resolveVideoEncoder(value = process.env.VOD_VIDEO_ENCODER) {
   const normalized = typeof value === 'string' ? value.trim().toLowerCase() : '';

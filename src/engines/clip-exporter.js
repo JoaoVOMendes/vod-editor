@@ -10,6 +10,9 @@ const VIDEO_ENCODER_ARGS = {
   libx264: ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '21', '-pix_fmt', 'yuv420p'],
   h264_nvenc: ['-c:v', 'h264_nvenc', '-preset', 'p4', '-rc', 'vbr', '-cq', '21', '-pix_fmt', 'yuv420p'],
   h264_amf: ['-c:v', 'h264_amf', '-quality', 'balanced', '-rc', 'cqp', '-qp_i', '21', '-qp_p', '21', '-pix_fmt', 'yuv420p'],
+  av1_nvenc: ['-c:v', 'av1_nvenc', '-preset', 'p4', '-rc', 'vbr', '-cq', '28', '-pix_fmt', 'yuv420p'],
+  av1_amf: ['-c:v', 'av1_amf', '-quality', 'balanced', '-rc', 'cqp', '-qp_i', '28', '-qp_p', '28', '-pix_fmt', 'yuv420p'],
+  libsvtav1: ['-c:v', 'libsvtav1', '-preset', '6', '-crf', '30', '-pix_fmt', 'yuv420p'],
 };
 
 export const EBU_R128_LOUDNORM_FILTER = 'loudnorm=I=-14:TP=-1.5:LRA=11';
@@ -83,6 +86,9 @@ const ENCODER_METADATA = {
   libx264: { kind: 'cpu', vendor: 'cpu', label: 'x264 (CPU)' },
   h264_nvenc: { kind: 'gpu', vendor: 'nvidia', label: 'NVIDIA NVENC' },
   h264_amf: { kind: 'gpu', vendor: 'amd', label: 'AMD AMF' },
+  av1_nvenc: { kind: 'gpu', vendor: 'nvidia', label: 'NVIDIA AV1 NVENC' },
+  av1_amf: { kind: 'gpu', vendor: 'amd', label: 'AMD AV1 AMF' },
+  libsvtav1: { kind: 'cpu', vendor: 'cpu', label: 'SVT-AV1 (CPU)' },
 };
 
 function parseAvailableEncoders(availableEncoders) {
@@ -117,10 +123,11 @@ export function getEncoderCapabilities({
   );
   const parsed = parseAvailableEncoders(availableEncoders);
   const available = parsed === null ? ['libx264'] : parsed;
-  const gpuEncoders = available.filter((enc) => enc !== 'libx264');
+  const gpuEncoders = available.filter((enc) => ENCODER_METADATA[enc]?.kind === 'gpu');
+  const configuredIsGpu = ENCODER_METADATA[resolvedConfigured]?.kind === 'gpu';
 
   const recommendedEncoder =
-    resolvedConfigured !== 'libx264' && available.includes(resolvedConfigured)
+    configuredIsGpu && available.includes(resolvedConfigured)
       ? resolvedConfigured
       : gpuEncoders[0]
         || (available.includes(resolvedConfigured) ? resolvedConfigured : null)
